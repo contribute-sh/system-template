@@ -1,0 +1,58 @@
+name: Shape issue
+description: Ask for a new sharded spec clause, manifest fragment, and test cases.
+title: "Shape: "
+labels: ["shape"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A shape issue adds a sharded clause under `spec/clauses/<ID>.md`, its manifest fragment `tests/manifest.d/<ID>.json`, and its test cases under `tests/cases/<ID>/` (plus optional compile-time-only stubs in `tests/stubs_test.go`, never runtime `ErrNotImplemented`).
+
+        Sharded per-clause files let parallel shape PRs merge with zero conflicts. A new case should fail on `main` until its build issue implements the clause.
+
+        Anyone can open one. It opens for claims when a confirmer other than you comments `/ready`. Editing the files after `/ready` requires a fresh `/ready`.
+  - type: textarea
+    id: adds
+    attributes:
+      label: What it adds
+      description: The clause ID (e.g. C02), behavior summary, and source specification section.
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Files it may change
+      description: One path per line. Use sharded paths (`spec/clauses/**`, `tests/manifest.d/**`, `tests/cases/**`, `tests/fresh/**`, `tests/*_test.go`) or legacy `SPEC.md`, `manifest.json`, `cases/**`, `suites/**`.
+      placeholder: |
+        spec/clauses/C02.md
+        tests/manifest.d/C02.json
+        tests/cases/C02/*
+    validations:
+      required: true
+  - type: input
+    id: depends
+    attributes:
+      label: Depends on
+      description: The issues that must merge before this one can be claimed. Leave empty if none.
+      placeholder: "#4, #7"
+  - type: dropdown
+    id: points
+    attributes:
+      label: Points
+      description: 1 for a clause with a few cases, 3 for the largest piece that fits in 400 changed lines.
+      options:
+        - "1"
+        - "2"
+        - "3"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Edge cases, compile-time interface signatures (G3), or fresh-case hints.
+  - type: input
+    id: owner
+    attributes:
+      label: Test owner
+      description: Closed test only. The name of the test owner that wrote this issue.

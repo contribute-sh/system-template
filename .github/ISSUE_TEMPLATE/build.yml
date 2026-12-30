@@ -1,0 +1,68 @@
+name: Build issue
+description: Ask for code that turns the cases of one sharded clause green.
+title: "Build: "
+labels: ["build"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A build issue names one clause from `spec/clauses/`, the cases in `tests/manifest.d/<ID>.json` it must turn green, and the source files it may change. It never lists spec, manifest, or public case files (use `/amend code_interface|test_defect|scope` if a spec/test defect is found, subject to the 2-amendment circuit breaker).
+
+        Keep `VERSION` as the single source of truth for `--version` output. Routine reviewer objections with failing fresh cases are self-fixed directly on the PR branch without waiting for a human ruling.
+
+        Anyone can open one. It opens for claims when a confirmer other than you comments `/ready`. Editing cases or files after `/ready` requires a fresh `/ready`.
+  - type: input
+    id: clause
+    attributes:
+      label: Clause
+      description: The clause ID from `spec/clauses/` (or `SPEC.md`), such as C02 or C3.
+      placeholder: C02
+    validations:
+      required: true
+  - type: textarea
+    id: cases
+    attributes:
+      label: Cases it must turn green
+      description: One case ID per line, as listed in `tests/manifest.d/<ID>.json` (or `manifest.json`).
+      placeholder: |
+        C02/simple-string
+        C02/reserved
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Files it may change
+      description: One path per line from the repository root. `*` matches within a directory and `**` across directories.
+      placeholder: |
+        pkg/expand/*.go
+        changelog.d/*
+    validations:
+      required: true
+  - type: input
+    id: depends
+    attributes:
+      label: Depends on
+      description: The issues that must merge before this one can be claimed. Leave empty if none.
+      placeholder: "#4, #7"
+  - type: dropdown
+    id: points
+    attributes:
+      label: Points
+      description: 1 for an hour or two of agent work, 3 for the largest piece that fits in 400 changed lines.
+      options:
+        - "1"
+        - "2"
+        - "3"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Hints, traps, fresh-case expectations, and what earlier attempts learned.
+  - type: input
+    id: owner
+    attributes:
+      label: Test owner
+      description: Closed test only. The name of the test owner that wrote this issue.

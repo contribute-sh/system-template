@@ -1,0 +1,7 @@
+{
+  "clause": "C01",
+  "required": true,
+  "cases": [
+    "C01/smoke"
+  ]
+}

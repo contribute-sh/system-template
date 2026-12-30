@@ -1,0 +1,449 @@
+name: Clerk
+
+# Automated 6-primitive Clerk workflow (replaces manual visit.py):
+# - Serialized via `concurrency: { group: clerk-ledger, cancel-in-progress: false }` so bursts never drop commands.
+# - NEVER triggers on `pull_request_target` and NEVER executes untrusted PR code on the host (only trusted `main` + `ledger`).
+# - Checks out pinned `contribute-sh/clerk@v1.0.0` and `contribute-sh/check-runner@v1.0.0` natively in Actions.
+# - Converts GitHub REST comments to canonical Clerk Event JSON via `tools/gh_events_to_clerk.py`,
+#   runs `clerk reduce` atomically (#6), draws 3 multi-family reviewers (`clerk draw`, G2),
+#   builds prose-stripped review bundles (`clerk bundle`, strip_prose=True + Tests=2, G1),
+#   executes reviewer fresh cases strictly via sealed `run_sealed_cases.py` (never faked),
+#   publishes the single required `clerk/ready` commit status (#7), auto-merges via Clerk App token
+#   (`CLERK_APP_ID` / `CLERK_APP_PRIVATE_KEY`, NEVER `GITHUB_TOKEN`), auto-reverts red `main`
+#   with the real resolved PR number, and runs `clerk check-release` + automated release tagging (#15, #17).
+# - ZERO `${{ ... }}` interpolations inside any `run:` block (all values passed strictly via `env:`).
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: ["PR Checks", "Scope Gate", "Main Baseline"]
+    types: [completed]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: clerk-ledger
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  statuses: write
+  checks: read
+
+jobs:
+  clerk:
+    name: clerk
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Mint Clerk GitHub App installation token (never GITHUB_TOKEN for merges/tags)
+        id: clerk-app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CLERK_APP_ID }}
+          private-key: ${{ secrets.CLERK_APP_PRIVATE_KEY }}
+
+      - name: Checkout trusted main with full history (NEVER PR head code)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: repo
+          fetch-depth: 0
+          token: ${{ steps.clerk-app-token.outputs.token }}
+
+      - name: Checkout orphan ledger branch with full history
+        uses: actions/checkout@v4
+        with:
+          ref: ledger
+          path: _ledger
+          fetch-depth: 0
+          token: ${{ steps.clerk-app-token.outputs.token }}
+
+      - name: Checkout pinned contribute-sh/clerk@v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: contribute-sh/clerk
+          ref: v1.0.0
+          path: _clerk
+          persist-credentials: false
+
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: contribute-sh/check-runner
+          ref: v1.0.0
+          path: _check-runner
+          persist-credentials: false
+
+      - name: Set up Go 1.24 for offline Clerk and Stage-0 AST checker build
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Build pinned clerk and Stage-0 Go AST checker offline
+        run: |
+          set -euo pipefail
+          mkdir -p _clerk/bin
+          (cd _clerk && CGO_ENABLED=0 GOPROXY=off go build -trimpath -o bin/clerk ./cmd/clerk)
+          CGO_ENABLED=0 GOPROXY=off go build -trimpath -buildvcs=false \
+            -o _check-runner/runner/go_ast_check \
+            _check-runner/runner/go_ast_check.go
+
+      - name: Run atomic clerk reduce, reviewer draw, prose-stripped bundle, clerk/ready, auto-merge, auto-revert, and release gate
+        env:
+          CLERK_TOKEN: ${{ steps.clerk-app-token.outputs.token }}
+          TARGET_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.run_id }}
+          MAIN_SHA: ${{ github.sha }}
+          CLERK_BIN: ${{ vars.CLERK_BIN || '_clerk/bin/clerk' }}
+          CLERK_AUTOMERGE: ${{ vars.CLERK_AUTOMERGE || 'false' }}
+          RUN_SEALED_CASES: ${{ vars.RUN_SEALED_CASES_SCRIPT || '_check-runner/scripts/run_sealed_cases.py' }}
+          SEALED_GO_PKG: ${{ vars.SEALED_GO_PKG || '' }}
+        run: |
+          set -euo pipefail
+
+          # 1. Drain GitHub comments since (last_reconciled_at - 5m) and convert to canonical Clerk Event JSON (#6)
+          python3 - <<'PY'
+          import datetime as dt, json, os, pathlib, urllib.request
+
+          repo = os.environ["TARGET_REPO"]
+          token = os.environ["CLERK_TOKEN"]
+          state_path = pathlib.Path("_ledger/state.json")
+          since = None
+          if state_path.is_file():
+              st = json.loads(state_path.read_text(encoding="utf-8"))
+              last = (st.get("meta") or {}).get("last_reconciled_at") or st.get("last_reconciled_at")
+              if last:
+                  ts = dt.datetime.fromisoformat(last.replace("Z", "+00:00")) - dt.timedelta(minutes=5)
+                  since = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          def gh_get(url):
+              req = urllib.request.Request(
+                  url,
+                  headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          comments_url = f"https://api.github.com/repos/{repo}/issues/comments?per_page=100"
+          if since:
+              comments_url += f"&since={since}"
+          comments = gh_get(comments_url)
+          open_prs = gh_get(f"https://api.github.com/repos/{repo}/pulls?state=open&per_page=100")
+
+          pathlib.Path("/tmp/raw_gh_comments.json").write_text(json.dumps(comments, indent=2) + "\n", encoding="utf-8")
+          pathlib.Path("/tmp/raw_gh_prs.json").write_text(json.dumps(open_prs, indent=2) + "\n", encoding="utf-8")
+          print(f"[clerk] Drained {len(comments)} comment(s) and {len(open_prs)} open PR(s) (cursor overlap -5m)")
+          PY
+
+          python3 repo/tools/gh_events_to_clerk.py convert-comments \
+            --comments /tmp/raw_gh_comments.json \
+            --prs /tmp/raw_gh_prs.json \
+            --out /tmp/clerk_events.json
+
+          "${CLERK_BIN}" reduce \
+            --ledger _ledger/ledger.ndjson \
+            --events /tmp/clerk_events.json \
+            --out-ledger _ledger/ledger.ndjson \
+            --out-state _ledger/state.json \
+            --redraw-hours 6
+
+          # 2. Persist updated append-only ledger branch atomically (rebase retry, fail loudly if all 5 attempts fail)
+          (
+            cd _ledger
+            git config user.name "contribute-sh-clerk[bot]"
+            git config user.email "contribute-sh-clerk[bot]@users.noreply.github.com"
+            git add ledger.ndjson state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "clerk: atomic reduce run ${RUN_ID}"
+              PUSHED="false"
+              for attempt in 1 2 3 4 5; do
+                if git push origin HEAD:ledger; then
+                  PUSHED="true"
+                  break
+                fi
+                git pull --rebase origin ledger
+              done
+              if [ "${PUSHED}" != "true" ]; then
+                echo "ERROR: failed to push updated ledger after 5 attempts" >&2
+                exit 1
+              fi
+            fi
+          )
+
+          # 3. For each open PR: draw 3 multi-family reviewers, build prose-stripped bundle (strip_prose=True + Tests=2),
+          #    normalize real GitHub check runs (all 5 required checks), execute reviewer fresh cases via sealed runner,
+          #    evaluate `clerk can-merge`, publish `clerk/ready`, and auto-merge via Clerk App token (#7)
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, shutil, subprocess, tempfile, urllib.request
+
+          repo = os.environ["TARGET_REPO"]
+          token = os.environ["CLERK_TOKEN"]
+          clerk_bin = os.environ["CLERK_BIN"]
+          automerge = os.environ["CLERK_AUTOMERGE"].lower() == "true"
+          sealed_script = os.environ["RUN_SEALED_CASES"]
+          sealed_go_pkg = os.environ.get("SEALED_GO_PKG", "").strip()
+          pulled_image = False
+
+          def ensure_pinned_image_pulled():
+              nonlocal pulled_image
+              if pulled_image:
+                  return
+              lock_text = pathlib.Path("repo/check-runner.lock").read_text(encoding="utf-8")
+              ref = ""
+              for raw in lock_text.splitlines():
+                  s = raw.strip()
+                  if not s or s.startswith("#"):
+                      continue
+                  if m := re.match(r"^(?:IMAGE_REF|CHECK_RUNNER_IMAGE|IMAGE)\s*=\s*(.+)$", s):
+                      ref = m.group(1).strip().strip('"').strip("'")
+                      break
+                  if "@sha256:" in s:
+                      ref = s
+                      break
+              if ref:
+                  subprocess.run(["docker", "pull", ref], check=True)
+                  pulled_image = True
+
+          def gh(method, path, payload=None):
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+              }
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(f"https://api.github.com/{path}", data=data, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  raw = resp.read().decode("utf-8")
+                  return json.loads(raw) if raw.strip() else {}
+
+          pulls = json.loads(pathlib.Path("/tmp/raw_gh_prs.json").read_text(encoding="utf-8"))
+          for pr in pulls:
+              num = str(pr["number"])
+              head_sha = pr["head"]["sha"]
+              base_sha = pr["base"]["sha"]
+
+              # Fetch real check runs on head_sha and normalize with all 5 required checks (fail-closed)
+              raw_runs = gh("GET", f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100")
+              raw_runs_path = pathlib.Path(f"/tmp/raw-checks-{num}.json")
+              raw_runs_path.write_text(json.dumps(raw_runs, indent=2) + "\n", encoding="utf-8")
+              checks_path = pathlib.Path(f"/tmp/checks-{num}.json")
+              subprocess.run(
+                  [
+                      "python3", "repo/tools/gh_events_to_clerk.py", "prepare-checks",
+                      "--head-sha", head_sha,
+                      "--check-runs", str(raw_runs_path),
+                      "--out", str(checks_path),
+                  ],
+                  check=True,
+              )
+
+              # Fetch PR head git object for merge-tree & bundle verification (never executed on host!)
+              subprocess.run(["git", "-C", "repo", "fetch", "--no-tags", "origin", f"pull/{num}/head"], check=False)
+
+              # Draw 3 reviewers across >= 2 model families (G2)
+              seed = hashlib.sha256(f"{repo}:{num}:{head_sha}".encode("utf-8")).hexdigest()
+              subprocess.run(
+                  [
+                      clerk_bin, "draw",
+                      "--state", "_ledger/state.json",
+                      "--pr", num,
+                      "--seed", seed,
+                      "--count", "3",
+                      "--min-families", "2",
+                      "--out", f"/tmp/draw-{num}.json",
+                  ],
+                  check=False,
+              )
+
+              # Build mandatory prose-stripped review bundle (G1: strip_prose=True + Tests=2 anchor)
+              subprocess.run(
+                  [
+                      clerk_bin, "bundle",
+                      "--repo", "repo",
+                      "--base", base_sha,
+                      "--head", head_sha,
+                      "--gate-json", str(checks_path),
+                      "--out", f"/tmp/bundle-{num}.json",
+                  ],
+                  check=False,
+              )
+
+              # Extract and execute real reviewer fresh cases via sealed runner (NEVER fake passed=true!)
+              fresh_cases_dir = pathlib.Path(f"/tmp/fresh-cases-{num}")
+              shutil.rmtree(fresh_cases_dir, ignore_errors=True)
+              extract_proc = subprocess.run(
+                  [
+                      "python3", "repo/tools/gh_events_to_clerk.py", "extract-fresh-cases",
+                      "--state", "_ledger/state.json",
+                      "--pr", num,
+                      "--out-dir", str(fresh_cases_dir),
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              fresh_meta = json.loads(extract_proc.stdout)
+              fresh_results_path = pathlib.Path(f"/tmp/fresh-results-{num}.json")
+              if fresh_results_path.exists():
+                  fresh_results_path.unlink()
+
+              if fresh_meta.get("total_fresh", 0) > 0 and pathlib.Path(sealed_script).is_file():
+                  ensure_pinned_image_pulled()
+                  with tempfile.TemporaryDirectory(prefix=f"clerk-pr-{num}-") as pr_stage:
+                      subprocess.run(
+                          ["git", "-C", "repo", "worktree", "add", "--detach", pr_stage, head_sha],
+                          check=True,
+                      )
+                      try:
+                          cmd_sealed = [
+                              "python3", sealed_script,
+                              "--lockfile", "repo/check-runner.lock",
+                              "--workspace", pr_stage,
+                              "--fresh-dir", str(fresh_cases_dir),
+                              "--out", str(fresh_results_path),
+                          ]
+                          if sealed_go_pkg:
+                              cmd_sealed.extend(["--go-pkg", sealed_go_pkg])
+                          for ref_path in fresh_meta.get("referenced_paths", []):
+                              cand = pathlib.Path(pr_stage) / ref_path
+                              if cand.is_file():
+                                  cmd_sealed.extend(["--fresh-file", str(cand)])
+                          subprocess.run(cmd_sealed, check=False)
+                      finally:
+                          subprocess.run(["git", "-C", "repo", "worktree", "remove", "--force", pr_stage], check=False)
+
+              # Evaluate single `clerk/ready` gate (fail-closed if fresh cases exist without executed sealed report)
+              can_merge_cmd = [
+                  clerk_bin, "can-merge",
+                  "--state", "_ledger/state.json",
+                  "--repo", "repo",
+                  "--pr", num,
+                  "--head", head_sha,
+                  "--base", base_sha,
+                  "--checks", str(checks_path),
+              ]
+              if fresh_results_path.is_file():
+                  can_merge_cmd.extend(["--fresh-results", str(fresh_results_path)])
+
+              proc = subprocess.run(can_merge_cmd, capture_output=True, text=True, check=False)
+              ready = proc.returncode == 0
+              status_state = "success" if ready else "pending"
+              desc = "All Clerk gates passed (clerk/ready)" if ready else "Awaiting checks, confirmations, or fresh cases"
+              gh(
+                  "POST",
+                  f"repos/{repo}/statuses/{head_sha}",
+                  {"state": status_state, "context": "clerk/ready", "description": desc[:140]},
+              )
+
+              if ready and automerge:
+                  gh(
+                      "PUT",
+                      f"repos/{repo}/pulls/{num}/merge",
+                      {"sha": head_sha, "merge_method": "merge"},
+                  )
+                  print(f"[clerk] Auto-merged PR #{num} at {head_sha[:7]} via Clerk App token")
+          PY
+
+          # 4. On push to main: check for red main baseline regression (auto-revert with real PR number) and release gate (#15, #17)
+          if [ "${EVENT_NAME}" = "push" ] || [ "${EVENT_NAME}" = "workflow_run" ] || [ "${EVENT_NAME}" = "schedule" ]; then
+            if [ -f "_ledger/baselines/${MAIN_SHA}.json" ]; then
+              export PARENT_SHA="$(git -C repo rev-parse "${MAIN_SHA}^1" 2>/dev/null || true)"
+              if [ -n "${PARENT_SHA}" ] && [ -f "_ledger/baselines/${PARENT_SHA}.json" ]; then
+                python3 - <<'PY'
+          import json, os, pathlib, subprocess, urllib.request
+
+          repo = os.environ["TARGET_REPO"]
+          token = os.environ["CLERK_TOKEN"]
+          main_sha = os.environ["MAIN_SHA"]
+          parent_sha = os.environ["PARENT_SHA"]
+          automerge = os.environ["CLERK_AUTOMERGE"].lower() == "true"
+
+          cur = json.loads(pathlib.Path(f"_ledger/baselines/{main_sha}.json").read_text(encoding="utf-8")).get("cases", {})
+          prev = json.loads(pathlib.Path(f"_ledger/baselines/{parent_sha}.json").read_text(encoding="utf-8")).get("cases", {})
+          regressed = sorted(c for c, s in prev.items() if s == "pass" and cur.get(c) != "pass")
+          if regressed:
+              print(f"[clerk] RED MAIN DETECTED on {main_sha[:7]}: regressed cases = {regressed}; opening auto-revert")
+              pathlib.Path("/tmp/red_main.json").write_text(
+                  json.dumps({"main_sha": main_sha, "parent_sha": parent_sha, "regressed": regressed}) + "\n",
+                  encoding="utf-8",
+              )
+              if automerge:
+                  # Resolve the real merged PR number via /commits/{sha}/pulls (with commit-message fallback)
+                  pulls_req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/commits/{main_sha}/pulls",
+                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                  )
+                  try:
+                      with urllib.request.urlopen(pulls_req, timeout=30) as p_resp:
+                          commit_pulls = json.loads(p_resp.read().decode("utf-8"))
+                  except Exception:
+                      commit_pulls = []
+                  pathlib.Path("/tmp/commit_pulls.json").write_text(json.dumps(commit_pulls) + "\n", encoding="utf-8")
+                  commit_msg = subprocess.check_output(["git", "-C", "repo", "log", "-1", "--pretty=%B", main_sha], text=True)
+                  res_proc = subprocess.run(
+                      [
+                          "python3", "repo/tools/gh_events_to_clerk.py", "resolve-reverted-pr",
+                          "--pulls", "/tmp/commit_pulls.json",
+                          "--commit-msg", commit_msg,
+                      ],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  reverted_pr = int(res_proc.stdout.strip()) if res_proc.returncode == 0 and res_proc.stdout.strip().isdigit() else 0
+                  if reverted_pr <= 0:
+                      raise SystemExit(f"ERROR: could not resolve merged PR number for red main commit {main_sha}")
+
+                  branch = f"clerk-revert-{reverted_pr}-{main_sha[:7]}"
+                  subprocess.run(["git", "-C", "repo", "config", "user.name", "contribute-sh-clerk[bot]"], check=True)
+                  subprocess.run(["git", "-C", "repo", "config", "user.email", "contribute-sh-clerk[bot]@users.noreply.github.com"], check=True)
+                  subprocess.run(["git", "-C", "repo", "switch", "-c", branch, main_sha], check=True)
+                  parents = subprocess.check_output(["git", "-C", "repo", "rev-list", "--parents", "-n", "1", main_sha], text=True).split()
+                  revert_cmd = ["git", "-C", "repo", "revert", "--no-edit"] + (["-m", "1"] if len(parents) > 2 else []) + [main_sha]
+                  subprocess.run(revert_cmd, check=True)
+                  subprocess.run(["git", "-C", "repo", "push", "origin", branch], check=True)
+                  body = (
+                      f"Issue: #\nUpkeep:\nReverts: #{reverted_pr}\nAgent: clerk\nModel: deterministic\n\n"
+                      f"Automated Clerk revert of PR #{reverted_pr} (`{main_sha[:7]}`) after red main baseline regression: {', '.join(regressed)}.\n"
+                  )
+                  payload = json.dumps({"title": f"Revert #{reverted_pr} (red main {main_sha[:7]})", "head": branch, "base": "main", "body": body}).encode("utf-8")
+                  req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/pulls",
+                      data=payload,
+                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "Content-Type": "application/json"},
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      created = json.loads(resp.read().decode("utf-8"))
+                  print(f"[clerk] Opened auto-revert PR #{created.get('number')} reverting #{reverted_pr} ({main_sha[:7]})")
+          PY
+              fi
+            fi
+
+            if [ ! -f /tmp/red_main.json ] && [ -f _ledger/trials.json ]; then
+              if "${CLERK_BIN}" check-release \
+                --repo repo \
+                --state _ledger/state.json \
+                --trials _ledger/trials.json \
+                --soak-hours 72; then
+                TAG="v$(tr -d '[:space:]' < repo/VERSION)"
+                if ! git -C repo rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+                  git -C repo config user.name "contribute-sh-clerk[bot]"
+                  git -C repo config user.email "contribute-sh-clerk[bot]@users.noreply.github.com"
+                  git -C repo tag -a "${TAG}" -m "Automated Clerk release ${TAG}"
+                  git -C repo push origin "refs/tags/${TAG}"
+                  echo "[clerk] Tagged automated release ${TAG}"
+                fi
+              fi
+            fi
+          fi

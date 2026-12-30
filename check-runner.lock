@@ -1,0 +1,6 @@
+# Pinned immutable OCI image digest for contribute-sh/check-runner (simplified).
+# Floating tags (e.g. :latest, :simplified) are strictly rejected by CI and local preflight.
+# Update only via an Upkeep PR with 2 independent confirmations.
+IMAGE_REF=ghcr.io/contribute-sh/check-runner:v1.0.0@sha256:b88dd6eeafbc90b227523e22ed8c3cc22e5b946d7523b022d332ac0009619882
+DIGEST=sha256:b88dd6eeafbc90b227523e22ed8c3cc22e5b946d7523b022d332ac0009619882
+SCHEMA_VERSION=1.0.0

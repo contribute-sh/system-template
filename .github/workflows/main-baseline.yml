@@ -1,0 +1,164 @@
+name: Main Baseline
+
+# Invariant: NEVER set `cancel-in-progress: true` on main-baseline.yml so every
+# merged main commit (including M^1 and M needed for exact revert delta
+# `(baselines[M] \ baselines[M^1]) ∩ current_main`) persists its immutable
+# `baselines/<main_sha>.json` to both Actions Cache and the orphan `ledger` branch.
+# ZERO `${{ ... }}` interpolations inside any `run:` block.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  main-baseline:
+    name: main-baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout main commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: repo
+
+      - name: Checkout orphan ledger branch
+        uses: actions/checkout@v4
+        with:
+          ref: ledger
+          path: _ledger
+
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: contribute-sh/check-runner
+          ref: v1.0.0
+          path: _check-runner
+          persist-credentials: false
+
+      - name: Set up Go 1.24 for offline Stage-0 Go AST checker build
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Build Stage-0 Go AST checker offline
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOPROXY=off go build -trimpath -buildvcs=false \
+            -o _check-runner/runner/go_ast_check \
+            _check-runner/runner/go_ast_check.go
+
+      - name: Restore/Save SHA-keyed baseline cache
+        id: baseline-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/baseline-cache
+          key: baseline-${{ github.sha }}
+
+      - name: Execute main suite inside pinned check-runner@sha256 and record baseline
+        env:
+          TARGET_SHA: ${{ github.sha }}
+          RUN_SEALED_CASES: ${{ vars.RUN_SEALED_CASES_SCRIPT || '_check-runner/scripts/run_sealed_cases.py' }}
+          SEALED_GO_PKG: ${{ vars.SEALED_GO_PKG || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/baseline-cache
+
+          IMAGE_REF="$(python3 - <<'PY'
+          import pathlib, re, sys
+          lock = pathlib.Path("repo/check-runner.lock").read_text(encoding="utf-8")
+          ref = ""
+          for raw in lock.splitlines():
+              s = raw.strip()
+              if not s or s.startswith("#"):
+                  continue
+              if m := re.match(r"^(?:IMAGE_REF|CHECK_RUNNER_IMAGE|IMAGE)\s*=\s*(.+)$", s):
+                  ref = m.group(1).strip().strip('"').strip("'")
+                  break
+              if "@sha256:" in s:
+                  ref = s
+                  break
+          if not re.search(r"@sha256:[0-9a-f]{64}$", ref):
+              sys.exit(f"ERROR: check-runner.lock must pin @sha256:<64-hex> (got {ref!r})")
+          print(ref)
+          PY
+          )"
+          echo "Using pinned check-runner: ${IMAGE_REF}"
+          docker pull "${IMAGE_REF}"
+
+          GO_PKG_ARGS=()
+          if [ -n "${SEALED_GO_PKG}" ]; then
+            GO_PKG_ARGS=(--go-pkg "${SEALED_GO_PKG}")
+          fi
+
+          if [ -f "${RUN_SEALED_CASES}" ]; then
+            python3 "${RUN_SEALED_CASES}" \
+              --lockfile repo/check-runner.lock \
+              --workspace repo \
+              "${GO_PKG_ARGS[@]}" \
+              --record-baseline \
+              --out /tmp/baseline-cache/baseline.json
+          else
+            docker run --rm --init \
+              --network=none --read-only --cap-drop=ALL \
+              --security-opt=no-new-privileges --pids-limit=256 \
+              --memory=512m --memory-swap=512m --cpus=1 \
+              --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+              --tmpfs /scratch:rw,noexec,nosuid,size=64m \
+              --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
+              --user 10001:10001 \
+              -e HOME=/scratch -e GOCACHE=/build/gocache -e GOTMPDIR=/build -e GOPROXY=off -e CGO_ENABLED=0 \
+              -v "${PWD}/repo:/workspace:ro" -w /workspace \
+              "${IMAGE_REF}" \
+              -c 'python3 harness/run.py' > /tmp/baseline-cache/baseline.json
+          fi
+
+          # Also run Go smoke/package suite offline inside pinned check-runner@sha256
+          set +e
+          docker run --rm --init \
+            --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=256 \
+            --memory=512m --memory-swap=512m --cpus=1 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+            --tmpfs /scratch:rw,noexec,nosuid,size=64m \
+            --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
+            --user 10001:10001 \
+            -e HOME=/scratch -e GOCACHE=/build/gocache -e GOTMPDIR=/build -e GOPROXY=off -e CGO_ENABLED=0 \
+            -v "${PWD}/repo:/workspace:ro" -w /workspace \
+            "${IMAGE_REF}" \
+            -c 'go test -json -count=1 ./...' > /tmp/baseline-cache/raw-go-test.jsonl
+          TEST_EXIT=$?
+          set -e
+          echo "Main Go suite exited ${TEST_EXIT} (pending shape clauses may be red on main)"
+
+      - name: Persist baselines/<main_sha>.json to ledger branch (rebase retry, never cancel-in-progress)
+        working-directory: _ledger
+        env:
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p baselines
+          cp /tmp/baseline-cache/baseline.json "baselines/${TARGET_SHA}.json"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "baselines/${TARGET_SHA}.json"
+          if git diff --cached --quiet; then
+            echo "Baseline already recorded for ${TARGET_SHA}"
+            exit 0
+          fi
+          git commit -m "baseline: record main ${TARGET_SHA}"
+          for attempt in 1 2 3 4 5; do
+            if git push origin HEAD:ledger; then
+              echo "Pushed baseline for ${TARGET_SHA} on attempt ${attempt}"
+              exit 0
+            fi
+            echo "Push conflict on attempt ${attempt}; rebasing onto origin/ledger..."
+            git pull --rebase origin ledger
+          done
+          echo "ERROR: failed to push baseline after 5 attempts" >&2
+          exit 1

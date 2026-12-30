@@ -1,0 +1,197 @@
+name: Scope Gate
+
+# Security invariants:
+# - Provisioned via Dec 2, 2026 path-scoped Actions policy strictly for `.github/workflows/scope.yml`.
+# - Checks out ONLY trusted `main`, `ledger`, and pinned `contribute-sh/clerk@v1.0.0` (NEVER PR head code!).
+# - Zero job-level `if:` skip conditions across shape, build, upkeep, revert, amendment.
+# - Strictly enforces `tools/paths.json` (rejecting `.github/**`, `harness/**`, `tools/**`,
+#   `check-runner.lock`, `CLAUDE.md`, `AGENTS.md`, etc. on non-upkeep PRs) for both
+#   `_ledger/ledger.ndjson` (Clerk) and legacy `_ledger/ledger.jsonl` repos.
+# - ZERO `${{ ... }}` interpolations inside any `run:` block (all fields passed via `env:`).
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+concurrency:
+  group: scope-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  scope:
+    name: scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout trusted main only (NEVER PR head code)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: repo
+          persist-credentials: false
+
+      - name: Checkout orphan ledger branch (read-only)
+        uses: actions/checkout@v4
+        with:
+          ref: ledger
+          path: _ledger
+          persist-credentials: false
+
+      - name: Checkout pinned contribute-sh/clerk@v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: contribute-sh/clerk
+          ref: v1.0.0
+          path: _clerk
+          persist-credentials: false
+
+      - name: Set up Go 1.24 for offline Clerk build
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Build pinned clerk binary offline
+        run: |
+          set -euo pipefail
+          mkdir -p _clerk/bin
+          (cd _clerk && CGO_ENABLED=0 GOPROXY=off go build -trimpath -o bin/clerk ./cmd/clerk)
+
+      - name: Validate PR scope against trusted paths.json + ledger and run G3 check-stubs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CLERK_BIN: ${{ vars.CLERK_BIN || '_clerk/bin/clerk' }}
+        run: |
+          set -euo pipefail
+
+          # 1. Fetch PR metadata, changed files (paginated), and linked issue via GitHub REST API (never PR checkout)
+          python3 - <<'PY'
+          import json, os, pathlib, re, urllib.request
+
+          repo = os.environ["TARGET_REPO"]
+          pr_num = os.environ["PR_NUMBER"]
+          token = os.environ["GITHUB_TOKEN"]
+
+          def gh_get(path):
+              req = urllib.request.Request(
+                  f"https://api.github.com/{path}",
+                  headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          pr = gh_get(f"repos/{repo}/pulls/{pr_num}")
+          files = []
+          page = 1
+          while True:
+              chunk = gh_get(f"repos/{repo}/pulls/{pr_num}/files?per_page=100&page={page}")
+              if not chunk:
+                  break
+              files.extend(chunk)
+              if len(chunk) < 100:
+                  break
+              page += 1
+
+          pathlib.Path("/tmp/scope_pr.json").write_text(json.dumps(pr) + "\n", encoding="utf-8")
+          pathlib.Path("/tmp/scope_files.json").write_text(json.dumps(files) + "\n", encoding="utf-8")
+
+          body = re.sub(r"<!--.*?-->", "", pr.get("body") or "", flags=re.S)
+          if m := re.search(r"(?im)^[ \t]*Issue[ \t]*:[ \t]*#?(\d+)[ \t]*$", body):
+              issue_num = int(m.group(1))
+              if issue_num > 0:
+                  issue = gh_get(f"repos/{repo}/issues/{issue_num}")
+                  pathlib.Path("/tmp/scope_issue.json").write_text(json.dumps(issue) + "\n", encoding="utf-8")
+          PY
+
+          # 2. Enforce scope strictly: check Clerk `_ledger/ledger.ndjson` + `state.json` first, legacy `ledger.jsonl` fallback
+          if [ -f "_ledger/ledger.ndjson" ]; then
+            STATE_ARG=""
+            if [ -f "_ledger/state.json" ]; then
+              STATE_ARG="_ledger/state.json"
+            fi
+            ISSUE_ARG=""
+            if [ -f "/tmp/scope_issue.json" ]; then
+              ISSUE_ARG="/tmp/scope_issue.json"
+            fi
+            python3 repo/tools/gh_events_to_clerk.py check-scope \
+              --paths repo/tools/paths.json \
+              --pr /tmp/scope_pr.json \
+              --files /tmp/scope_files.json \
+              --state "${STATE_ARG}" \
+              --issue "${ISSUE_ARG}"
+          elif [ -f "_ledger/ledger.jsonl" ]; then
+            python3 repo/tools/checks.py scope \
+              --event "${GITHUB_EVENT_PATH}" \
+              --repo "${TARGET_REPO}" \
+              --ledger "_ledger/ledger.jsonl"
+          else
+            ISSUE_ARG=""
+            if [ -f "/tmp/scope_issue.json" ]; then
+              ISSUE_ARG="/tmp/scope_issue.json"
+            fi
+            python3 repo/tools/gh_events_to_clerk.py check-scope \
+              --paths repo/tools/paths.json \
+              --pr /tmp/scope_pr.json \
+              --files /tmp/scope_files.json \
+              --issue "${ISSUE_ARG}"
+          fi
+
+          # 3. Fetch PR-changed *_test.go files strictly as untrusted data (never executed) and run G3 check-stubs
+          mkdir -p /tmp/pr_stubs_ro
+          python3 - <<'PY'
+          import base64, json, os, pathlib, sys, urllib.parse, urllib.request
+
+          repo = os.environ["TARGET_REPO"]
+          head_sha = os.environ["HEAD_SHA"]
+          token = os.environ["GITHUB_TOKEN"]
+          out_dir = pathlib.Path("/tmp/pr_stubs_ro")
+          pr = json.loads(pathlib.Path("/tmp/scope_pr.json").read_text(encoding="utf-8"))
+          head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name") or repo
+          files = json.loads(pathlib.Path("/tmp/scope_files.json").read_text(encoding="utf-8"))
+
+          for entry in files:
+              name = entry.get("filename", "")
+              if entry.get("status") == "removed" or not name.endswith("_test.go"):
+                  continue
+              if ".." in name.split("/") or name.startswith("/"):
+                  sys.exit(f"FAIL: unsafe path in PR file list: {name}")
+              quoted = urllib.parse.quote(name, safe="/")
+              c_req = urllib.request.Request(
+                  f"https://api.github.com/repos/{head_repo}/contents/{quoted}?ref={head_sha}",
+                  headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+              )
+              with urllib.request.urlopen(c_req, timeout=30) as c_resp:
+                  payload = json.loads(c_resp.read().decode("utf-8"))
+              raw = base64.b64decode(payload.get("content", ""))
+              dest = out_dir / name
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              dest.write_bytes(raw)
+          PY
+
+          if [ -x "${CLERK_BIN}" ] || command -v "${CLERK_BIN}" >/dev/null 2>&1; then
+            "${CLERK_BIN}" check-stubs --dir /tmp/pr_stubs_ro
+          else
+            python3 - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path("/tmp/pr_stubs_ro")
+          bad = []
+          for p in sorted(root.rglob("*_test.go")):
+              txt = p.read_text(encoding="utf-8", errors="replace")
+              code = "\n".join(ln.split("//", 1)[0] for ln in txt.splitlines())
+              if re.search(r"\bErrNotImplemented\b", code):
+                  bad.append(str(p.relative_to(root)))
+          if bad:
+              sys.exit(f"FAIL (G3): runtime ErrNotImplemented reference forbidden in stub tests: {', '.join(bad)}")
+          print("[scope] G3 check-stubs PASS")
+          PY
+          fi

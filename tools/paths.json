@@ -1,0 +1,53 @@
+{
+  "shape": [
+    "spec/clauses/**",
+    "tests/manifest.d/**",
+    "tests/cases/**",
+    "tests/fresh/**",
+    "tests/*_test.go",
+    "SPEC.md",
+    "manifest.json",
+    "cases/**",
+    "suites/**",
+    ".gitmodules"
+  ],
+  "upkeep": [
+    ".github/**",
+    "harness/**",
+    "tools/**",
+    "rehearsals/**",
+    "check-runner.lock",
+    "Makefile",
+    "CONTRIBUTING.md",
+    "STEWARD.md",
+    "SECURITY.md",
+    "SETUP.md",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "LICENSE",
+    ".gitignore",
+    ".gitattributes",
+    ".editorconfig",
+    "**/requirements*.txt",
+    "**/pyproject.toml",
+    "**/package.json",
+    "**/package-lock.json",
+    "**/pnpm-lock.yaml",
+    "**/yarn.lock",
+    "**/go.mod",
+    "**/go.sum",
+    "**/Cargo.toml",
+    "**/Cargo.lock",
+    "**/Gemfile",
+    "**/Gemfile.lock"
+  ],
+  "uncounted": [
+    "LICENSE",
+    "**/package-lock.json",
+    "**/pnpm-lock.yaml",
+    "**/yarn.lock",
+    "**/go.sum",
+    "**/Cargo.lock",
+    "**/Gemfile.lock"
+  ]
+}

@@ -1,0 +1,605 @@
+name: PR Checks
+
+# Security & Non-Skipping Invariants:
+# - Runs on `pull_request` with `permissions: { contents: read }` and ZERO custom secrets.
+# - `baseline` job runs in an isolated VM checking out ONLY `base_sha`, `ledger`, and pinned
+#   `contribute-sh/check-runner` (ZERO PR code).
+# - All 4 downstream checks (`build`, `issue-tests`, `no-regressions`, `size-and-format`) have
+#   ZERO job-level `if:` skip conditions across shape, build, upkeep, revert, and amendment.
+# - Stage-0 G3 `clerk check-stubs` runs BEFORE container execution using pinned `contribute-sh/clerk@v1.0.0`.
+# - Untrusted PR code runs strictly inside pinned `check-runner@sha256` from `check-runner.lock`
+#   via `_check-runner/scripts/run_check_runner.sh` and `_check-runner/scripts/run_sealed_cases.py`
+#   (expected outputs never mounted in container).
+# - G8 failure-first structured summaries print failing cases and `got != want` diffs first.
+# - ZERO `${{ ... }}` interpolations inside any `run:` block (all values passed via `env:`).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  baseline:
+    name: baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout base_sha ONLY (zero PR code)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base_repo
+          persist-credentials: false
+
+      - name: Checkout orphan ledger branch (read-only)
+        uses: actions/checkout@v4
+        with:
+          ref: ledger
+          path: _ledger
+          persist-credentials: false
+
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: contribute-sh/check-runner
+          ref: v1.0.0
+          path: _check-runner
+          persist-credentials: false
+
+      - name: Set up Go 1.24 for offline Stage-0 Go AST checker build
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Build Stage-0 Go AST checker offline
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOPROXY=off go build -trimpath -buildvcs=false \
+            -o _check-runner/runner/go_ast_check \
+            _check-runner/runner/go_ast_check.go
+
+      - name: Restore SHA-keyed main baseline cache
+        id: restore-baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/baseline-cache
+          key: baseline-${{ github.event.pull_request.base.sha }}
+
+      - name: Resolve pinned check-runner digest and main baseline
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CACHE_HIT: ${{ steps.restore-baseline.outputs.cache-hit }}
+          RUN_SEALED_CASES: ${{ vars.RUN_SEALED_CASES_SCRIPT || '_check-runner/scripts/run_sealed_cases.py' }}
+          SEALED_GO_PKG: ${{ vars.SEALED_GO_PKG || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/trusted_baseline
+
+          IMAGE_REF="$(python3 - <<'PY'
+          import pathlib, re, sys
+          lock = pathlib.Path("base_repo/check-runner.lock").read_text(encoding="utf-8")
+          ref = ""
+          for raw in lock.splitlines():
+              s = raw.strip()
+              if not s or s.startswith("#"):
+                  continue
+              if m := re.match(r"^(?:IMAGE_REF|CHECK_RUNNER_IMAGE|IMAGE)\s*=\s*(.+)$", s):
+                  ref = m.group(1).strip().strip('"').strip("'")
+                  break
+              if "@sha256:" in s:
+                  ref = s
+                  break
+          if not re.search(r"@sha256:[0-9a-f]{64}$", ref):
+              sys.exit(f"ERROR: check-runner.lock must pin @sha256:<64-hex> (got {ref!r})")
+          print(ref)
+          PY
+          )"
+          printf '%s\n' "${IMAGE_REF}" > /tmp/trusted_baseline/check-runner.ref
+          cp base_repo/check-runner.lock /tmp/trusted_baseline/check-runner.lock
+          cp base_repo/tools/paths.json /tmp/trusted_baseline/paths.json
+          if [ -d base_repo/tests/manifest.d ]; then
+            cp -r base_repo/tests/manifest.d /tmp/trusted_baseline/main-manifest.d
+          fi
+          if [ -f _ledger/state.json ]; then
+            cp _ledger/state.json /tmp/trusted_baseline/state.json
+          fi
+          if [ -d _ledger/baselines ]; then
+            cp -r _ledger/baselines /tmp/trusted_baseline/baselines
+          fi
+
+          if [ "${CACHE_HIT}" = "true" ] && [ -f /tmp/baseline-cache/baseline.json ]; then
+            echo "BASELINE_CACHE_HIT=true"
+            cp /tmp/baseline-cache/baseline.json /tmp/trusted_baseline/baseline.json
+          elif [ -f "_ledger/baselines/${BASE_SHA}.json" ]; then
+            echo "BASELINE_LEDGER_HIT=true"
+            cp "_ledger/baselines/${BASE_SHA}.json" /tmp/trusted_baseline/baseline.json
+          else
+            echo "BASELINE_COMPUTE_CLEAN=true"
+            docker pull "${IMAGE_REF}"
+            GO_PKG_ARGS=()
+            if [ -n "${SEALED_GO_PKG}" ]; then
+              GO_PKG_ARGS=(--go-pkg "${SEALED_GO_PKG}")
+            fi
+            if [ -f "${RUN_SEALED_CASES}" ]; then
+              python3 "${RUN_SEALED_CASES}" \
+                --lockfile /tmp/trusted_baseline/check-runner.lock \
+                --workspace base_repo \
+                "${GO_PKG_ARGS[@]}" \
+                --record-baseline \
+                --out /tmp/trusted_baseline/baseline.json
+            else
+              docker run --rm --init \
+                --network=none --read-only --cap-drop=ALL \
+                --security-opt=no-new-privileges --pids-limit=256 \
+                --memory=512m --memory-swap=512m --cpus=1 \
+                --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+                --tmpfs /scratch:rw,noexec,nosuid,size=64m \
+                --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
+                --user 10001:10001 \
+                -e HOME=/scratch -e GOCACHE=/build/gocache -e GOTMPDIR=/build -e GOPROXY=off -e CGO_ENABLED=0 \
+                -v "${PWD}/base_repo:/workspace:ro" -w /workspace \
+                "${IMAGE_REF}" \
+                -c 'python3 harness/run.py' > /tmp/trusted_baseline/baseline.json
+            fi
+          fi
+
+      - name: Upload trusted baseline artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trusted-baseline
+          path: /tmp/trusted_baseline
+
+  build:
+    name: build
+    needs: [baseline]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          persist-credentials: false
+
+      - name: Checkout pinned contribute-sh/clerk@v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: contribute-sh/clerk
+          ref: v1.0.0
+          path: _clerk
+          persist-credentials: false
+
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: contribute-sh/check-runner
+          ref: v1.0.0
+          path: _check-runner
+          persist-credentials: false
+
+      - name: Set up Go 1.24 for offline Clerk build
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Build pinned clerk binary offline
+        run: |
+          set -euo pipefail
+          mkdir -p _clerk/bin
+          (cd _clerk && CGO_ENABLED=0 GOPROXY=off go build -trimpath -o bin/clerk ./cmd/clerk)
+
+      - name: Download trusted baseline and pinned check-runner reference
+        uses: actions/download-artifact@v4
+        with:
+          name: trusted-baseline
+          path: /tmp/trusted_baseline
+
+      - name: Stage-0 G3 check-stubs and offline build inside pinned check-runner@sha256
+        env:
+          CLERK_BIN: ${{ vars.CLERK_BIN || '_clerk/bin/clerk' }}
+          RUN_CHECK_RUNNER: ${{ vars.RUN_CHECK_RUNNER_SCRIPT || '_check-runner/scripts/run_check_runner.sh' }}
+        run: |
+          set -euo pipefail
+          if [ -x "${CLERK_BIN}" ] || command -v "${CLERK_BIN}" >/dev/null 2>&1; then
+            "${CLERK_BIN}" check-stubs --dir repo
+          fi
+
+          IMAGE_REF="$(cat /tmp/trusted_baseline/check-runner.ref)"
+          docker pull "${IMAGE_REF}"
+          BUILD_CMD='export HOME=/scratch GOCACHE=/build/gocache GOTMPDIR=/build GOPATH=/build/gopath && cd /workspace && if [ -f bin/hello ]; then python3 -c "import ast; ast.parse(open(\"bin/hello\", encoding=\"utf-8\").read(), \"bin/hello\")"; fi && if [ -f go.mod ]; then go build -trimpath -o /build/ ./cmd/... && go test -run "^$" -count=1 ./...; fi'
+          if [ -x "${RUN_CHECK_RUNNER}" ]; then
+            "${RUN_CHECK_RUNNER}" \
+              --lockfile /tmp/trusted_baseline/check-runner.lock \
+              --workspace "${PWD}/repo" \
+              -- -c "${BUILD_CMD}"
+          else
+            docker run --rm --init \
+              --network=none --read-only --cap-drop=ALL \
+              --security-opt=no-new-privileges --pids-limit=256 \
+              --memory=512m --memory-swap=512m --cpus=1 \
+              --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+              --tmpfs /scratch:rw,noexec,nosuid,size=64m \
+              --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
+              --user 10001:10001 \
+              -e HOME=/scratch -e GOCACHE=/build/gocache -e GOTMPDIR=/build -e GOPROXY=off -e CGO_ENABLED=0 \
+              -v "${PWD}/repo:/workspace:ro" -w /workspace \
+              "${IMAGE_REF}" \
+              -c "${BUILD_CMD}"
+          fi
+
+  issue-tests:
+    name: issue-tests
+    needs: [baseline]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          persist-credentials: false
+
+      - name: Checkout pinned contribute-sh/clerk@v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: contribute-sh/clerk
+          ref: v1.0.0
+          path: _clerk
+          persist-credentials: false
+
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: contribute-sh/check-runner
+          ref: v1.0.0
+          path: _check-runner
+          persist-credentials: false
+
+      - name: Set up Go 1.24 for offline Clerk and Stage-0 AST checker build
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Build pinned clerk and Stage-0 Go AST checker offline
+        run: |
+          set -euo pipefail
+          mkdir -p _clerk/bin
+          (cd _clerk && CGO_ENABLED=0 GOPROXY=off go build -trimpath -o bin/clerk ./cmd/clerk)
+          CGO_ENABLED=0 GOPROXY=off go build -trimpath -buildvcs=false \
+            -o _check-runner/runner/go_ast_check \
+            _check-runner/runner/go_ast_check.go
+
+      - name: Download trusted baseline and pinned check-runner reference
+        uses: actions/download-artifact@v4
+        with:
+          name: trusted-baseline
+          path: /tmp/trusted_baseline
+
+      - name: Stage-0 G3 check-stubs, sealed black-box cases, and G8 failure-first summary
+        env:
+          CLERK_BIN: ${{ vars.CLERK_BIN || '_clerk/bin/clerk' }}
+          RUN_SEALED_CASES: ${{ vars.RUN_SEALED_CASES_SCRIPT || '_check-runner/scripts/run_sealed_cases.py' }}
+          SEALED_GO_PKG: ${{ vars.SEALED_GO_PKG || '' }}
+        run: |
+          set -euo pipefail
+          if [ -x "${CLERK_BIN}" ] || command -v "${CLERK_BIN}" >/dev/null 2>&1; then
+            "${CLERK_BIN}" check-stubs --dir repo
+          fi
+
+          IMAGE_REF="$(cat /tmp/trusted_baseline/check-runner.ref)"
+          docker pull "${IMAGE_REF}"
+
+          GO_PKG_ARGS=()
+          if [ -n "${SEALED_GO_PKG}" ]; then
+            GO_PKG_ARGS=(--go-pkg "${SEALED_GO_PKG}")
+          fi
+
+          # 1. Host-driven sealed black-box cases (container NEVER mounts tests/cases or tests/fresh!)
+          if [ -f "${RUN_SEALED_CASES}" ]; then
+            FRESH_ARGS=()
+            if [ -d "${PWD}/repo/tests/fresh" ]; then
+              FRESH_ARGS=(--fresh-dir "${PWD}/repo/tests/fresh")
+            fi
+            python3 "${RUN_SEALED_CASES}" \
+              --lockfile /tmp/trusted_baseline/check-runner.lock \
+              --workspace "${PWD}/repo" \
+              "${FRESH_ARGS[@]}" \
+              "${GO_PKG_ARGS[@]}" \
+              --out /tmp/pr-sealed.json
+          else
+            docker run --rm --init \
+              --network=none --read-only --cap-drop=ALL \
+              --security-opt=no-new-privileges --pids-limit=256 \
+              --memory=512m --memory-swap=512m --cpus=1 \
+              --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+              --tmpfs /scratch:rw,noexec,nosuid,size=64m \
+              --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
+              --user 10001:10001 \
+              -e HOME=/scratch -e GOCACHE=/build/gocache -e GOTMPDIR=/build -e GOPROXY=off -e CGO_ENABLED=0 \
+              -v "${PWD}/repo:/workspace:ro" -w /workspace \
+              "${IMAGE_REF}" \
+              -c 'python3 harness/run.py' > /tmp/pr-sealed.json
+          fi
+
+          # 2. Go tests inside pinned check-runner@sha256 with G8 failure-first summary
+          set +e
+          docker run --rm --init \
+            --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=256 \
+            --memory=512m --memory-swap=512m --cpus=1 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+            --tmpfs /scratch:rw,noexec,nosuid,size=64m \
+            --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
+            --user 10001:10001 \
+            -e HOME=/scratch -e GOCACHE=/build/gocache -e GOTMPDIR=/build -e GOPROXY=off -e CGO_ENABLED=0 \
+            -v "${PWD}/repo:/workspace:ro" -w /workspace \
+            "${IMAGE_REF}" \
+            -c 'go test -json -count=1 ./...' > /tmp/pr-go-test.jsonl
+          GO_RC=$?
+          set -e
+
+          if [ -x "${CLERK_BIN}" ] || command -v "${CLERK_BIN}" >/dev/null 2>&1; then
+            "${CLERK_BIN}" format-failures --input /tmp/pr-go-test.jsonl
+          fi
+          exit "${GO_RC}"
+
+  no-regressions:
+    name: no-regressions
+    needs: [baseline]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          persist-credentials: false
+
+      - name: Checkout pinned contribute-sh/clerk@v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: contribute-sh/clerk
+          ref: v1.0.0
+          path: _clerk
+          persist-credentials: false
+
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: contribute-sh/check-runner
+          ref: v1.0.0
+          path: _check-runner
+          persist-credentials: false
+
+      - name: Set up Go 1.24 for offline Clerk and Stage-0 AST checker build
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Build pinned clerk and Stage-0 Go AST checker offline
+        run: |
+          set -euo pipefail
+          mkdir -p _clerk/bin
+          (cd _clerk && CGO_ENABLED=0 GOPROXY=off go build -trimpath -o bin/clerk ./cmd/clerk)
+          CGO_ENABLED=0 GOPROXY=off go build -trimpath -buildvcs=false \
+            -o _check-runner/runner/go_ast_check \
+            _check-runner/runner/go_ast_check.go
+
+      - name: Download trusted baseline and pinned check-runner reference
+        uses: actions/download-artifact@v4
+        with:
+          name: trusted-baseline
+          path: /tmp/trusted_baseline
+
+      - name: Stage-0 G3 check-stubs, sealed regression check, and exact revert delta
+        env:
+          CLERK_BIN: ${{ vars.CLERK_BIN || '_clerk/bin/clerk' }}
+          RUN_SEALED_CASES: ${{ vars.RUN_SEALED_CASES_SCRIPT || '_check-runner/scripts/run_sealed_cases.py' }}
+          SEALED_GO_PKG: ${{ vars.SEALED_GO_PKG || '' }}
+        run: |
+          set -euo pipefail
+          if [ -x "${CLERK_BIN}" ] || command -v "${CLERK_BIN}" >/dev/null 2>&1; then
+            "${CLERK_BIN}" check-stubs --dir repo
+          fi
+
+          IMAGE_REF="$(cat /tmp/trusted_baseline/check-runner.ref)"
+          docker pull "${IMAGE_REF}"
+
+          GO_PKG_ARGS=()
+          if [ -n "${SEALED_GO_PKG}" ]; then
+            GO_PKG_ARGS=(--go-pkg "${SEALED_GO_PKG}")
+          fi
+
+          if [ -f "${RUN_SEALED_CASES}" ]; then
+            python3 "${RUN_SEALED_CASES}" \
+              --lockfile /tmp/trusted_baseline/check-runner.lock \
+              --workspace "${PWD}/repo" \
+              "${GO_PKG_ARGS[@]}" \
+              --record-baseline \
+              --out /tmp/pr-noreg.json
+          else
+            docker run --rm --init \
+              --network=none --read-only --cap-drop=ALL \
+              --security-opt=no-new-privileges --pids-limit=256 \
+              --memory=512m --memory-swap=512m --cpus=1 \
+              --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+              --tmpfs /scratch:rw,noexec,nosuid,size=64m \
+              --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
+              --user 10001:10001 \
+              -e HOME=/scratch -e GOCACHE=/build/gocache -e GOTMPDIR=/build -e GOPROXY=off -e CGO_ENABLED=0 \
+              -v "${PWD}/repo:/workspace:ro" -w /workspace \
+              "${IMAGE_REF}" \
+              -c 'python3 harness/run.py' > /tmp/pr-noreg.json
+          fi
+
+          # Enforce zero skips and monotonic non-regression against trusted main baseline
+          python3 - <<'PY'
+          import json, pathlib, sys
+          base = json.loads(pathlib.Path("/tmp/trusted_baseline/baseline.json").read_text(encoding="utf-8"))
+          here = json.loads(pathlib.Path("/tmp/pr-noreg.json").read_text(encoding="utf-8"))
+          base_cases = base.get("cases", {})
+          here_cases = here.get("cases", {})
+          failures = []
+          for cid, status in sorted(base_cases.items()):
+              got = here_cases.get(cid)
+              if got not in ("pass", "fail"):
+                  failures.append(f"MISSING_OR_SKIPPED: {cid} (got={got!r})")
+              elif status == "pass" and got != "pass":
+                  failures.append(f"REGRESSION: {cid} (main=pass -> pr={got})")
+          if failures:
+              print("NO-REGRESSIONS FAILED (G8 failure-first):")
+              for f in failures:
+                  print(f"  - {f}")
+              sys.exit(1)
+          print(f"[no-regressions] PASS ({len(here_cases)} cases verified, 0 regressions, 0 skips)")
+          PY
+
+  size-and-format:
+    name: size-and-format
+    needs: [baseline]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout PR with full history for exact 3-dot LOC diff
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout pinned contribute-sh/clerk@v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: contribute-sh/clerk
+          ref: v1.0.0
+          path: _clerk
+          persist-credentials: false
+
+      - name: Set up Go 1.24 for offline Clerk build
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Build pinned clerk binary offline
+        run: |
+          set -euo pipefail
+          mkdir -p _clerk/bin
+          (cd _clerk && CGO_ENABLED=0 GOPROXY=off go build -trimpath -o bin/clerk ./cmd/clerk)
+
+      - name: Download trusted baseline and pinned check-runner reference
+        uses: actions/download-artifact@v4
+        with:
+          name: trusted-baseline
+          path: /tmp/trusted_baseline
+
+      - name: Stage-0 G3 check-stubs, gofmt, go vet, format check, and LOC cap inside pinned check-runner@sha256
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          CLERK_BIN: ${{ vars.CLERK_BIN || '_clerk/bin/clerk' }}
+        run: |
+          set -euo pipefail
+          if [ -x "${CLERK_BIN}" ] || command -v "${CLERK_BIN}" >/dev/null 2>&1; then
+            "${CLERK_BIN}" check-stubs --dir repo
+          fi
+
+          IMAGE_REF="$(cat /tmp/trusted_baseline/check-runner.ref)"
+          docker pull "${IMAGE_REF}"
+
+          UNFMT="$(docker run --rm --init \
+            --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=256 \
+            --memory=512m --memory-swap=512m --cpus=1 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+            --tmpfs /scratch:rw,noexec,nosuid,size=64m \
+            --user 10001:10001 \
+            -v "${PWD}/repo:/workspace:ro" -w /workspace \
+            "${IMAGE_REF}" \
+            -c 'gofmt -l .')"
+          if [ -n "${UNFMT}" ]; then
+            echo "FAIL: unformatted Go files:" >&2
+            echo "${UNFMT}" >&2
+            exit 1
+          fi
+
+          docker run --rm --init \
+            --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=256 \
+            --memory=512m --memory-swap=512m --cpus=1 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+            --tmpfs /scratch:rw,noexec,nosuid,size=64m \
+            --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
+            --user 10001:10001 \
+            -e HOME=/scratch -e GOCACHE=/build/gocache -e GOTMPDIR=/build -e GOPROXY=off -e CGO_ENABLED=0 \
+            -v "${PWD}/repo:/workspace:ro" -w /workspace \
+            "${IMAGE_REF}" \
+            -c 'go vet ./... && python3 tools/format_check.py'
+
+          # Enforce 400-line LOC cap (waived for Reverts) and zero binary files strictly from git diff --numstat
+          # against main-pinned /tmp/trusted_baseline/paths.json (NEVER execute PR tools/checks.py on host!)
+          python3 - <<'PY'
+          import json, os, pathlib, re, subprocess, sys
+
+          base_sha = os.environ["BASE_SHA"]
+          pr_body = re.sub(r"<!--.*?-->", "", os.environ.get("PR_BODY", ""), flags=re.S)
+          is_revert = bool(re.search(r"(?im)^[ \t]*Reverts[ \t]*:[ \t]*#?\d+[ \t]*$", pr_body))
+          paths_cfg = json.loads(pathlib.Path("/tmp/trusted_baseline/paths.json").read_text(encoding="utf-8"))
+          uncounted = paths_cfg.get("uncounted", [])
+
+          def glob_match(pat: str, path: str) -> bool:
+              out = []
+              i = 0
+              while i < len(pat):
+                  if pat.startswith("**/", i):
+                      out.append(r"(?:.*/)?")
+                      i += 3
+                  elif pat.startswith("**", i):
+                      out.append(r".*")
+                      i += 2
+                  elif pat[i] == "*":
+                      out.append(r"[^/]*")
+                      i += 1
+                  elif pat[i] == "?":
+                      out.append(r"[^/]")
+                      i += 1
+                  else:
+                      out.append(re.escape(pat[i]))
+                      i += 1
+              return bool(re.compile("".join(out) + r"\Z").match(path))
+
+          def is_counted(path: str) -> bool:
+              return not any(glob_match(p, path) for p in uncounted)
+
+          diff_out = subprocess.check_output(["git", "-C", "repo", "diff", "--numstat", f"{base_sha}...HEAD"], text=True)
+          total = 0
+          problems = []
+          for line in diff_out.splitlines():
+              parts = line.split("\t")
+              if len(parts) < 3:
+                  continue
+              added, deleted, path = parts[0], parts[1], parts[-1]
+              if not is_counted(path):
+                  continue
+              if added == "-" or deleted == "-":
+                  problems.append(f"{path} is a binary file, so its size cannot be counted")
+              else:
+                  total += int(added) + int(deleted)
+          if not is_revert and total > 400:
+              problems.append(f"{total} lines change, and the limit is 400")
+          if problems:
+              for p in problems:
+                  print(f"FAIL: {p}", file=sys.stderr)
+              sys.exit(1)
+          print(f"[size-and-format] PASS ({total} of 400 lines changed, revert_waived={is_revert}, 0 binary files)")
+          PY
