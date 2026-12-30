@@ -194,7 +194,7 @@ jobs:
           pulled_image = False
 
           def ensure_pinned_image_pulled():
-              nonlocal pulled_image
+              global pulled_image
               if pulled_image:
                   return
               lock_text = pathlib.Path("repo/check-runner.lock").read_text(encoding="utf-8")
