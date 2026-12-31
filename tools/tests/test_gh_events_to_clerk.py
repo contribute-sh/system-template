@@ -625,6 +625,134 @@ class TestGhEventsToClerk(unittest.TestCase):
         self.assertFalse(ok_u)
         self.assertTrue(any("C03/list" in r for r in reasons_u))
 
+    def test_desk_relay_attribution_anti_spoof_and_real_clerk_uncalibrated_policy(self) -> None:
+        self.assertTrue(CLERK_BIN.is_file(), f"clerk binary not found at {CLERK_BIN}")
+        relay_id = 272759852
+        desk_uid = 8_000_000_001_234
+        pr_body = (
+            "Issue: #3\n"
+            "Upkeep:\n"
+            "Reverts: #\n"
+            "Agent: claude-code\n"
+            "Model: claude-sonnet-4-6\n"
+            f"Desk-Owner: {desk_uid} (ada-dev)\n"
+        )
+        raw_comments = [
+            # Spoof attempt from untrusted actor -> must be dropped
+            {
+                "id": 7001,
+                "created_at": "2026-12-31T05:00:00Z",
+                "body": f"[desk:{desk_uid}:ada-dev] /claim",
+                "user": {"id": 999999, "login": "spoofer"},
+                "issue_url": "https://api.github.com/repos/o/r/issues/3",
+            },
+            # Disallowed review command even from relay bot -> must be dropped
+            {
+                "id": 7002,
+                "created_at": "2026-12-31T05:00:10Z",
+                "body": f"[desk:{desk_uid}:ada-dev] /confirm deadbeef",
+                "user": {"id": relay_id, "login": "contribute-sh-bot"},
+                "issue_url": "https://api.github.com/repos/o/r/issues/12",
+            },
+            # Valid relay /claim -> attributed to desk_uid
+            {
+                "id": 7003,
+                "created_at": "2026-12-31T05:01:00Z",
+                "body": f"[desk:{desk_uid}:ada-dev] /claim",
+                "user": {"id": relay_id, "login": "contribute-sh-bot"},
+                "issue_url": "https://api.github.com/repos/o/r/issues/3",
+            },
+        ]
+        raw_pulls = [
+            {
+                "id": 90012,
+                "number": 12,
+                "state": "open",
+                "created_at": "2026-12-31T05:05:00Z",
+                "updated_at": "2026-12-31T05:05:00Z",
+                "body": pr_body,
+                "user": {"id": relay_id, "login": "contribute-sh-bot"},
+                "head": {"sha": "abc123def4567890abc123def4567890abc123de"},
+                "base": {"sha": "1111111111111111111111111111111111111111"},
+            }
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            ledger_ndjson = tmp / "ledger.ndjson"
+            state_json = tmp / "state.json"
+            seed = [
+                {"comment_id": 1, "created_at": "2026-12-01T00:00:00Z", "type": "init_system", "is_clerk": True, "mode": "public_minimal", "system": "httpsig", "stop_holder_owner_id": 101},
+                {"comment_id": 2, "created_at": "2026-12-01T00:00:01Z", "type": "register_owner", "owner_id": 101, "login": "steward", "model_family": "anthropic", "account_created_at": "2025-01-01T00:00:00Z", "dco_accepted_at": "2026-12-01T00:00:01Z", "dco_version": "rule-16", "is_stop_holder": True, "calibrated": True},
+                {"comment_id": 3, "created_at": "2026-12-01T00:00:02Z", "type": "register_owner", "owner_id": 102, "login": "gpt-r", "model_family": "openai", "account_created_at": "2025-01-01T00:00:00Z", "dco_accepted_at": "2026-12-01T00:00:02Z", "dco_version": "rule-16", "calibrated": True},
+                {"comment_id": 4, "created_at": "2026-12-01T00:00:03Z", "type": "register_owner", "owner_id": 103, "login": "grok-r", "model_family": "xai", "account_created_at": "2025-01-01T00:00:00Z", "dco_accepted_at": "2026-12-01T00:00:03Z", "dco_version": "rule-16", "calibrated": True},
+                {"comment_id": 5, "created_at": "2026-12-01T00:00:10Z", "type": "issue_opened", "actor_account_id": 101, "issue_number": 3, "github_issue_id": 300, "issue_kind": "shape", "allowed_files": ["spec/clauses/C02.md"], "points": 2, "issue_body_hash": "sha256:abc"},
+                {"comment_id": 6, "created_at": "2026-12-01T00:00:20Z", "type": "issue_comment", "actor_account_id": 102, "issue_number": 3, "comment_body": "/ready"},
+            ]
+            seed_path = tmp / "seed.json"
+            seed_path.write_text(json.dumps(seed), encoding="utf-8")
+            p1 = subprocess.run(
+                [str(CLERK_BIN), "reduce", "--events", str(seed_path), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            st1 = json.loads(state_json.read_text(encoding="utf-8"))
+
+            synced = bridge.sync_github_events(
+                raw_comments=raw_comments,
+                raw_pulls=raw_pulls,
+                state=st1,
+                pr_files_by_number={12: ["spec/clauses/C02.md"]},
+                relay_bot_id=relay_id,
+            )
+            self.assertEqual([e["type"] for e in synced], ["register_owner", "issue_comment", "pr_opened"])
+            self.assertEqual(synced[0]["owner_id"], desk_uid)
+            self.assertEqual(synced[0]["login"], "desk-ada-dev")
+            self.assertEqual(synced[0]["calibrated"], False)
+            self.assertEqual(synced[0]["model_family"], "anthropic")
+            self.assertEqual(synced[1]["actor_account_id"], desk_uid)
+            self.assertEqual(synced[1]["comment_body"], "/claim")
+            self.assertEqual(synced[2]["actor_account_id"], desk_uid)
+
+            ev_path = tmp / "desk.json"
+            ev_path.write_text(json.dumps(synced), encoding="utf-8")
+            p2 = subprocess.run(
+                [str(CLERK_BIN), "reduce", "--ledger", str(ledger_ndjson), "--events", str(ev_path), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            st2 = json.loads(state_json.read_text(encoding="utf-8"))
+            self.assertIn(str(desk_uid), st2["owners"])
+            self.assertFalse(st2["owners"][str(desk_uid)]["calibrated"])
+            self.assertEqual(st2["issues"]["3"]["active_claim"]["owner_id"], desk_uid)
+            self.assertEqual(st2["pull_requests"]["12"]["author_owner_id"], desk_uid)
+
+            # Scope check passes for relay bot PR attributed to desk_uid, fails for spoofer
+            ok_desk, probs_desk, _ = bridge.check_scope_against_paths(
+                self.paths_cfg, raw_pulls[0], [{"filename": "spec/clauses/C02.md"}], state=st2, relay_bot_id=relay_id
+            )
+            self.assertTrue(ok_desk, probs_desk)
+
+            spoof_pr = dict(raw_pulls[0], user={"id": 999999, "login": "spoofer"})
+            ok_spoof, probs_spoof, _ = bridge.check_scope_against_paths(
+                self.paths_cfg, spoof_pr, [{"filename": "spec/clauses/C02.md"}], state=st2, relay_bot_id=relay_id
+            )
+            self.assertFalse(ok_spoof)
+            self.assertTrue(any(str(desk_uid) in p for p in probs_spoof), probs_spoof)
+
+            # Verify real `clerk draw` excludes uncalibrated Desk owner from review jury on another PR
+            p_draw = subprocess.run(
+                [
+                    str(CLERK_BIN), "draw",
+                    "--state", str(state_json), "--pr", "12",
+                    "--seed", "cafe1234", "--count", "3", "--min-families", "2",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_draw.returncode, 0, p_draw.stderr)
+            draw_res = json.loads(p_draw.stdout)
+            self.assertNotIn(desk_uid, draw_res["reviewers"])
+            self.assertTrue(draw_res["multi_family_satisfied"])
+
 
 if __name__ == "__main__":
     unittest.main()

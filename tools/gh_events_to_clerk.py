@@ -26,6 +26,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import os
 import pathlib
 import re
 import sys
@@ -48,6 +49,7 @@ REQUIRED_CHECKS = (
 
 # Deterministic collision-free int64 synthetic comment_id namespaces (well above GitHub IDs).
 SYNTH_REGISTER_BASE = 9_100_000_000_000
+SYNTH_DESK_REGISTER_OFFSET = 50_000_000_000
 SYNTH_PR_OPENED_BASE = 9_200_000_000_000
 SYNTH_PR_SYNC_BASE = 9_300_000_000_000
 SYNTH_DRAW_BASE = 9_400_000_000_000
@@ -57,9 +59,21 @@ SYNTH_CHECKS_BASE = 9_700_000_000_000
 SYNTH_ISSUE_OPEN_BASE = 9_800_000_000_000
 SYNTH_HASH_MOD = 100_000_000_000
 
+# Stage 1.5 Desk Relay disjoint owner_id namespace (strictly verified against trusted relay_bot_id).
+DESK_OWNER_MIN = 8_000_000_000_000
+DESK_OWNER_MAX = 8_999_999_999_999
+DEFAULT_RELAY_BOT_ID = 272759852
+DESK_ALLOWED_COMMANDS = frozenset({"claim", "release"})
+
 MIN_ACCOUNT_AGE_DAYS = 90
 
 _VIRTUAL_PREFIX_RE = re.compile(r"^\[([a-zA-Z0-9._-]+)\]\s+(.*)$")
+_DESK_COMMENT_PREFIX_RE = re.compile(
+    r"^\[desk:(\d{13}):([a-z0-9][a-z0-9-]{1,30}[a-z0-9])\]\s+(/.*)$"
+)
+_DESK_OWNER_HEADER_RE = re.compile(
+    r"(?im)^[ \t]*Desk-Owner[ \t]*:[ \t]*(\d{13})[ \t]+\(([a-z0-9][a-z0-9-]{1,30}[a-z0-9])\)[ \t]*$"
+)
 _SLASH_CMD_RE = re.compile(r"^/([a-zA-Z0-9_-]+)(?:\s+(.*))?$")
 _ISSUE_URL_NUM_RE = re.compile(r"/issues/(\d+)$")
 _PR_MERGE_MSG_RE = re.compile(r"(?:Merge pull request #(\d+)|\(#(\d+)\))")
@@ -197,13 +211,64 @@ def extract_issue_number_from_url(issue_url: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+def default_relay_bot_id() -> int:
+    raw = (os.environ.get("CLERK_RELAY_BOT_ID") or "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 0
+    return DEFAULT_RELAY_BOT_ID
+
+
+def parse_desk_comment(body: str, actor_id: int, relay_bot_id: int) -> tuple[int, str, str] | None:
+    """Resolve `[desk:<id>:<handle>] /claim|/release` ONLY when posted by the trusted relay bot."""
+    if relay_bot_id <= 0 or actor_id != relay_bot_id:
+        return None
+    normalized = (body or "").replace("\r\n", "\n").strip()
+    if not normalized:
+        return None
+    lines = normalized.split("\n")
+    m = _DESK_COMMENT_PREFIX_RE.match(lines[0].strip())
+    if not m:
+        return None
+    desk_id = int(m.group(1))
+    handle = m.group(2).strip().lower()
+    cmd_line = m.group(3).strip()
+    if not (DESK_OWNER_MIN <= desk_id <= DESK_OWNER_MAX):
+        return None
+    m_cmd = _SLASH_CMD_RE.match(cmd_line)
+    if not m_cmd or m_cmd.group(1).strip().lower() not in DESK_ALLOWED_COMMANDS:
+        return None
+    rest = "\n".join(lines[1:])
+    rewritten = f"{cmd_line}\n{rest}".strip() if rest else cmd_line
+    return desk_id, f"desk-{handle}", rewritten
+
+
+def parse_desk_pr_owner(body: str, actor_id: int, relay_bot_id: int) -> tuple[int, str] | None:
+    """Resolve `Desk-Owner: <id> (<handle>)` PR header ONLY when opened by the trusted relay bot."""
+    if relay_bot_id <= 0 or actor_id != relay_bot_id:
+        return None
+    clean = re.sub(r"<!--.*?-->", "", (body or "").replace("\r\n", "\n"), flags=re.S)
+    m = _DESK_OWNER_HEADER_RE.search(clean)
+    if not m:
+        return None
+    desk_id = int(m.group(1))
+    handle = m.group(2).strip().lower()
+    if not (DESK_OWNER_MIN <= desk_id <= DESK_OWNER_MAX):
+        return None
+    return desk_id, f"desk-{handle}"
+
+
 def convert_github_comments(
     raw_comments: list[dict[str, Any]],
     pr_numbers: set[int] | None = None,
     repo_id: int = 0,
+    relay_bot_id: int | None = None,
 ) -> list[dict[str, Any]]:
     """Convert raw GitHub REST /issues/comments objects to canonical Clerk Event dicts."""
     pr_set = set(pr_numbers or ())
+    eff_relay_id = default_relay_bot_id() if relay_bot_id is None else int(relay_bot_id)
     events: list[dict[str, Any]] = []
     for raw in raw_comments:
         if not isinstance(raw, dict):
@@ -213,13 +278,21 @@ def convert_github_comments(
         body = str(raw.get("body") or "")
         if cid <= 0 or not created_at:
             continue
+        user = raw.get("user") or {}
+        actor_id = int(user.get("id") or 0)
+        actor_login = str(user.get("login") or "").strip()
+
+        desk_resolved = parse_desk_comment(body, actor_id, eff_relay_id)
+        if desk_resolved is not None:
+            actor_id, actor_login, body = desk_resolved
+        elif body.strip().startswith("[desk:"):
+            # Never interpret spoofed or disallowed `[desk:...]` commands from non-relay actors.
+            continue
+
         parsed = parse_leading_command(body)
         if parsed is None:
             continue
         virtual_actor, cmd = parsed
-        user = raw.get("user") or {}
-        actor_id = int(user.get("id") or 0)
-        actor_login = str(user.get("login") or "").strip()
         target_num = extract_issue_number_from_url(str(raw.get("issue_url") or ""))
         if target_num == 0:
             target_num = int(raw.get("issue_number") or raw.get("pr_number") or 0)
@@ -255,10 +328,12 @@ def check_scope_against_paths(
     pr_files: list[dict[str, Any]],
     state: dict[str, Any] | None = None,
     live_issue: dict[str, Any] | None = None,
+    relay_bot_id: int | None = None,
 ) -> tuple[bool, list[str], list[str]]:
     """Strictly enforce tools/paths.json, PR headers, and ledger claim/role state."""
     problems: list[str] = []
     notes: list[str] = []
+    eff_relay_id = default_relay_bot_id() if relay_bot_id is None else int(relay_bot_id)
 
     body = str(pr.get("body") or "")
     parsed = common.parse_pull_text(body)
@@ -290,6 +365,8 @@ def check_scope_against_paths(
         return False, problems, notes
 
     actor_id = int((pr.get("user") or {}).get("id") or 0)
+    if desk_pr := parse_desk_pr_owner(body, actor_id, eff_relay_id):
+        actor_id = desk_pr[0]
     meta = (state or {}).get("meta") or {}
     stop_holder_id = int(meta.get("stop_holder_owner_id") or meta.get("steward_owner_id") or 0)
     deputy_id = int(meta.get("deputy_owner_id") or 0)
@@ -603,12 +680,14 @@ def convert_github_pulls(
     pr_files_by_number: dict[int, list[str]] | None = None,
     extra_issue_kinds: dict[int, str] | None = None,
     repo_id: int = 0,
+    relay_bot_id: int | None = None,
 ) -> list[dict[str, Any]]:
     """Emit deterministic pr_opened, pr_synchronize, pr_merged, and pr_closed Clerk events."""
     existing_prs = (state or {}).get("pull_requests") or {}
     existing_issues = (state or {}).get("issues") or {}
     files_map = pr_files_by_number or {}
     extra_kinds = extra_issue_kinds or {}
+    eff_relay_id = default_relay_bot_id() if relay_bot_id is None else int(relay_bot_id)
     events: list[dict[str, Any]] = []
 
     for pr in raw_pulls:
@@ -626,6 +705,8 @@ def convert_github_pulls(
         uid = int(user.get("id") or 0)
         login = str(user.get("login") or "").strip()
         body = str(pr.get("body") or "")
+        if desk_pr := parse_desk_pr_owner(body, uid, eff_relay_id):
+            uid, login = desk_pr
         parsed = common.parse_pull_text(body)
         agent, model = extract_agent_model_headers(body)
         family = infer_model_family(model, agent)
@@ -789,6 +870,50 @@ def build_pr_merged_event(
     }
 
 
+def convert_desk_registrations(
+    desk_actors: dict[int, str],
+    state: dict[str, Any] | None = None,
+    earliest_activity_by_uid: dict[int, dt.datetime] | None = None,
+    model_family_by_uid: dict[int, str] | None = None,
+    min_age_days: int = MIN_ACCOUNT_AGE_DAYS,
+    now_utc: dt.datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Auto-register verified Desk Relay builders (DCO rule-16, calibrated=False for asymmetric anti-Sybil)."""
+    owners = (state or {}).get("owners") or {}
+    m2o = (state or {}).get("machine_to_owner") or {}
+    ref_now = now_utc or dt.datetime.now(dt.timezone.utc)
+    earliest_map = earliest_activity_by_uid or {}
+    family_map = model_family_by_uid or {}
+    events: list[dict[str, Any]] = []
+
+    for desk_uid, desk_login in sorted(desk_actors.items()):
+        if not (DESK_OWNER_MIN <= desk_uid <= DESK_OWNER_MAX) or not desk_login:
+            continue
+        if str(desk_uid) in owners or str(desk_uid) in m2o:
+            continue
+        activity_ts = earliest_map.get(desk_uid) or ref_now
+        reg_ts = activity_ts - dt.timedelta(seconds=1)
+        reg_iso = fmt_iso_utc(reg_ts)
+        acct_iso = fmt_iso_utc(reg_ts - dt.timedelta(days=min_age_days))
+        events.append({
+            "comment_id": SYNTH_REGISTER_BASE + SYNTH_DESK_REGISTER_OFFSET + (desk_uid - DESK_OWNER_MIN),
+            "created_at": reg_iso,
+            "type": "register_owner",
+            "actor_account_id": desk_uid,
+            "actor_login": desk_login,
+            "owner_id": desk_uid,
+            "login": desk_login,
+            "model_family": family_map.get(desk_uid, "external"),
+            "account_created_at": acct_iso,
+            "dco_accepted_at": reg_iso,
+            "dco_version": "rule-16",
+            "calibrated": False,
+        })
+
+    events.sort(key=lambda e: (str(e["created_at"]), int(e["comment_id"])))
+    return events
+
+
 def sync_github_events(
     raw_comments: list[dict[str, Any]],
     raw_pulls: list[dict[str, Any]],
@@ -802,17 +927,24 @@ def sync_github_events(
     min_age_days: int = MIN_ACCOUNT_AGE_DAYS,
     auto_calibrate: bool = True,
     now_utc: dt.datetime | None = None,
+    relay_bot_id: int | None = None,
 ) -> list[dict[str, Any]]:
     """Build full canonical Clerk Event batch from GitHub REST snapshots."""
     pr_numbers = {int(p["number"]) for p in raw_pulls if isinstance(p, dict) and p.get("number")}
+    eff_relay_id = default_relay_bot_id() if relay_bot_id is None else int(relay_bot_id)
     earliest = _collect_ledger_earliest_by_actor(ledger_lines or [])
     family_by_uid: dict[int, str] = {}
+    desk_actors: dict[int, str] = {}
 
     for c in raw_comments:
         if not isinstance(c, dict):
             continue
         uid = int((c.get("user") or {}).get("id") or 0)
         ts = parse_iso_utc(str(c.get("created_at") or ""))
+        desk_res = parse_desk_comment(str(c.get("body") or ""), uid, eff_relay_id)
+        if desk_res is not None:
+            uid = desk_res[0]
+            desk_actors.setdefault(uid, desk_res[1])
         if uid > 0 and ts is not None and (uid not in earliest or ts < earliest[uid]):
             earliest[uid] = ts
 
@@ -821,9 +953,13 @@ def sync_github_events(
             continue
         uid = int((pr.get("user") or {}).get("id") or 0)
         ts = parse_iso_utc(str(pr.get("created_at") or ""))
+        body = str(pr.get("body") or "")
+        if desk_pr := parse_desk_pr_owner(body, uid, eff_relay_id):
+            uid = desk_pr[0]
+            desk_actors.setdefault(uid, desk_pr[1])
         if uid > 0 and ts is not None and (uid not in earliest or ts < earliest[uid]):
             earliest[uid] = ts
-        agent, model = extract_agent_model_headers(str(pr.get("body") or ""))
+        agent, model = extract_agent_model_headers(body)
         if uid > 0 and (agent or model):
             family_by_uid[uid] = infer_model_family(model, agent)
 
@@ -844,6 +980,14 @@ def sync_github_events(
         auto_calibrate=auto_calibrate,
         now_utc=now_utc,
     )
+    desk_reg_events = convert_desk_registrations(
+        desk_actors,
+        state=state,
+        earliest_activity_by_uid=earliest,
+        model_family_by_uid=family_by_uid,
+        min_age_days=min_age_days,
+        now_utc=now_utc,
+    )
     issue_events = convert_github_issues(
         raw_issues or [],
         state=state,
@@ -851,16 +995,22 @@ def sync_github_events(
         repo_id=repo_id,
     )
     extra_issue_kinds = {int(e["issue_number"]): str(e["issue_kind"]) for e in issue_events}
-    comment_events = convert_github_comments(raw_comments, pr_numbers=pr_numbers, repo_id=repo_id)
+    comment_events = convert_github_comments(
+        raw_comments,
+        pr_numbers=pr_numbers,
+        repo_id=repo_id,
+        relay_bot_id=eff_relay_id,
+    )
     pr_events = convert_github_pulls(
         raw_pulls,
         state=state,
         pr_files_by_number=pr_files_by_number,
         extra_issue_kinds=extra_issue_kinds,
         repo_id=repo_id,
+        relay_bot_id=eff_relay_id,
     )
 
-    all_events = reg_events + issue_events + comment_events + pr_events
+    all_events = reg_events + desk_reg_events + issue_events + comment_events + pr_events
     all_events.sort(key=lambda e: (str(e["created_at"]), int(e["comment_id"])))
     return all_events
 
