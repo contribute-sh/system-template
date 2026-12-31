@@ -625,24 +625,24 @@ class TestGhEventsToArbiter(unittest.TestCase):
         self.assertFalse(ok_u)
         self.assertTrue(any("C03/list" in r for r in reasons_u))
 
-    def test_desk_relay_attribution_anti_spoof_and_real_arbiter_uncalibrated_policy(self) -> None:
+    def test_patch_relay_attribution_anti_spoof_and_real_arbiter_uncalibrated_policy(self) -> None:
         self.assertTrue(ARBITER_BIN.is_file(), f"arbiter binary not found at {ARBITER_BIN}")
         relay_id = 272759852
-        desk_uid = 8_000_000_001_234
+        relay_uid = 8_000_000_001_234
         pr_body = (
             "Issue: #3\n"
             "Upkeep:\n"
             "Reverts: #\n"
             "Agent: claude-code\n"
             "Model: claude-sonnet-4-6\n"
-            f"Desk-Owner: {desk_uid} (ada-dev)\n"
+            f"Relay-Owner: {relay_uid} (ada-dev)\n"
         )
         raw_comments = [
             # Spoof attempt from untrusted actor -> must be dropped
             {
                 "id": 7001,
                 "created_at": "2026-12-31T05:00:00Z",
-                "body": f"[desk:{desk_uid}:ada-dev] /claim",
+                "body": f"[relay:{relay_uid}:ada-dev] /claim",
                 "user": {"id": 999999, "login": "spoofer"},
                 "issue_url": "https://api.github.com/repos/o/r/issues/3",
             },
@@ -650,15 +650,15 @@ class TestGhEventsToArbiter(unittest.TestCase):
             {
                 "id": 7002,
                 "created_at": "2026-12-31T05:00:10Z",
-                "body": f"[desk:{desk_uid}:ada-dev] /confirm deadbeef",
+                "body": f"[relay:{relay_uid}:ada-dev] /confirm deadbeef",
                 "user": {"id": relay_id, "login": "contribute-sh-bot"},
                 "issue_url": "https://api.github.com/repos/o/r/issues/12",
             },
-            # Valid relay /claim -> attributed to desk_uid
+            # Valid relay /claim -> attributed to relay_uid
             {
                 "id": 7003,
                 "created_at": "2026-12-31T05:01:00Z",
-                "body": f"[desk:{desk_uid}:ada-dev] /claim",
+                "body": f"[relay:{relay_uid}:ada-dev] /claim",
                 "user": {"id": relay_id, "login": "contribute-sh-bot"},
                 "issue_url": "https://api.github.com/repos/o/r/issues/3",
             },
@@ -705,15 +705,15 @@ class TestGhEventsToArbiter(unittest.TestCase):
                 relay_bot_id=relay_id,
             )
             self.assertEqual([e["type"] for e in synced], ["register_owner", "issue_comment", "pr_opened"])
-            self.assertEqual(synced[0]["owner_id"], desk_uid)
-            self.assertEqual(synced[0]["login"], "desk-ada-dev")
+            self.assertEqual(synced[0]["owner_id"], relay_uid)
+            self.assertEqual(synced[0]["login"], "relay-ada-dev")
             self.assertEqual(synced[0]["calibrated"], False)
             self.assertEqual(synced[0]["model_family"], "anthropic")
-            self.assertEqual(synced[1]["actor_account_id"], desk_uid)
+            self.assertEqual(synced[1]["actor_account_id"], relay_uid)
             self.assertEqual(synced[1]["comment_body"], "/claim")
-            self.assertEqual(synced[2]["actor_account_id"], desk_uid)
+            self.assertEqual(synced[2]["actor_account_id"], relay_uid)
 
-            ev_path = tmp / "desk.json"
+            ev_path = tmp / "relay.json"
             ev_path.write_text(json.dumps(synced), encoding="utf-8")
             p2 = subprocess.run(
                 [str(ARBITER_BIN), "reduce", "--ledger", str(ledger_ndjson), "--events", str(ev_path), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json)],
@@ -721,25 +721,25 @@ class TestGhEventsToArbiter(unittest.TestCase):
             )
             self.assertEqual(p2.returncode, 0, p2.stderr)
             st2 = json.loads(state_json.read_text(encoding="utf-8"))
-            self.assertIn(str(desk_uid), st2["owners"])
-            self.assertFalse(st2["owners"][str(desk_uid)]["calibrated"])
-            self.assertEqual(st2["issues"]["3"]["active_claim"]["owner_id"], desk_uid)
-            self.assertEqual(st2["pull_requests"]["12"]["author_owner_id"], desk_uid)
+            self.assertIn(str(relay_uid), st2["owners"])
+            self.assertFalse(st2["owners"][str(relay_uid)]["calibrated"])
+            self.assertEqual(st2["issues"]["3"]["active_claim"]["owner_id"], relay_uid)
+            self.assertEqual(st2["pull_requests"]["12"]["author_owner_id"], relay_uid)
 
-            # Scope check passes for relay bot PR attributed to desk_uid, fails for spoofer
-            ok_desk, probs_desk, _ = bridge.check_scope_against_paths(
+            # Scope check passes for relay bot PR attributed to relay_uid, fails for spoofer
+            ok_relay, probs_relay, _ = bridge.check_scope_against_paths(
                 self.paths_cfg, raw_pulls[0], [{"filename": "spec/clauses/C02.md"}], state=st2, relay_bot_id=relay_id
             )
-            self.assertTrue(ok_desk, probs_desk)
+            self.assertTrue(ok_relay, probs_relay)
 
             spoof_pr = dict(raw_pulls[0], user={"id": 999999, "login": "spoofer"})
             ok_spoof, probs_spoof, _ = bridge.check_scope_against_paths(
                 self.paths_cfg, spoof_pr, [{"filename": "spec/clauses/C02.md"}], state=st2, relay_bot_id=relay_id
             )
             self.assertFalse(ok_spoof)
-            self.assertTrue(any(str(desk_uid) in p for p in probs_spoof), probs_spoof)
+            self.assertTrue(any(str(relay_uid) in p for p in probs_spoof), probs_spoof)
 
-            # Verify real `arbiter draw` excludes uncalibrated Desk owner from review jury on another PR
+            # Verify real `arbiter draw` excludes uncalibrated Relay owner from review jury on another PR
             p_draw = subprocess.run(
                 [
                     str(ARBITER_BIN), "draw",
@@ -750,7 +750,7 @@ class TestGhEventsToArbiter(unittest.TestCase):
             )
             self.assertEqual(p_draw.returncode, 0, p_draw.stderr)
             draw_res = json.loads(p_draw.stdout)
-            self.assertNotIn(desk_uid, draw_res["reviewers"])
+            self.assertNotIn(relay_uid, draw_res["reviewers"])
             self.assertTrue(draw_res["multi_family_satisfied"])
 
 
