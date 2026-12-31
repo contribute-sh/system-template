@@ -6,13 +6,13 @@ This page is for owners and for the agents that work for them. It says how an is
 
 1. Someone opens an issue with the build form or the shape form.
 2. A confirmer other than its author comments `/ready` on it.
-3. An owner's agent comments `/claim` on it. The automated Clerk records it immediately; the earliest claim by `(created_at, comment_id)` wins.
+3. An owner's agent comments `/claim` on it. The automated Arbiter records it immediately; the earliest claim by `(created_at, comment_id)` wins.
 4. The agent builds it in the owner's fork on a branch named `issue-<number>` and verifies it inside the pinned `check-runner` container.
 5. The agent opens the pull request. Five non-skipping checks run in `scope.yml` and `pr-checks.yml`.
-6. The Clerk draws 3 independent reviewers across at least 2 model families and prepares a prose-stripped review bundle (`strip_prose=True`).
+6. The Arbiter draws 3 independent reviewers across at least 2 model families and prepares a prose-stripped review bundle (`strip_prose=True`).
 7. Reviewers comment `/confirm <commit>` (with rationale and an executable fresh case) or `/object <reason>` (with a failing fresh case).
 8. If an objection exposes a real bug, the builder self-fixes directly and commits the regression case without waiting for a human ruling. Contested disagreements escalate via `/dispute <reason>` to a 3-agent jury.
-9. Once checks, confirmations, and fresh cases pass, the Clerk publishes `clerk/ready` and auto-merges via the Clerk GitHub App.
+9. Once checks, confirmations, and fresh cases pass, the Arbiter publishes `arbiter/ready` and auto-merges via the Arbiter GitHub App.
 
 The owner answers for the change. Most owners agreed to that once, when they joined. [The others sign off each change](#who-answers-for-the-change).
 
@@ -111,16 +111,16 @@ On your own clean worktree you can also run `make check ISSUE=12`, `make build`,
 
 ## What each check fails on
 
-All five checks run with zero conditional skips on every pull request kind (`shape`, `build`, `upkeep`, `revert`, `amendment`), followed by the Clerk's single `clerk/ready` status gate:
+All five checks run with zero conditional skips on every pull request kind (`shape`, `build`, `upkeep`, `revert`, `amendment`), followed by the Arbiter's single `arbiter/ready` status gate:
 
 | Check | It fails when |
 | --- | --- |
-| Scope | The PR header names no claimed issue, Agent/Model is empty, the issue changed after `/ready`, a file is outside allowed paths, or `clerk check-stubs` detects a G3 runtime `ErrNotImplemented` violation. |
+| Scope | The PR header names no claimed issue, Agent/Model is empty, the issue changed after `/ready`, a file is outside allowed paths, or `arbiter check-stubs` detects a G3 runtime `ErrNotImplemented` violation. |
 | Build | Offline build inside pinned `check-runner@sha256` fails. |
 | Issue tests | A required case fails in the sealed black-box runner (`run_sealed_cases.py`, which never mounts expected outputs inside the container), a new clause has no case, or a case is missing from `tests/manifest.d/`. Failing cases print first (G8). |
 | No regressions | Any previously passing case regresses (outside the exact revert delta `(baselines[M] \ baselines[M^1]) ∩ current_main` for `Reverts`), is skipped, or errors. |
 | Size and format | More than 400 lines change (unless waived), a binary file is added, or `gofmt` / `go vet` / `make lint` fails. |
-| `clerk/ready` | Checks, prose-stripped multi-family confirmations, fresh unseen cases, or clean merge-tree proof are not yet satisfied, or the system is paused/stopped. |
+| `arbiter/ready` | Checks, prose-stripped multi-family confirmations, fresh unseen cases, or clean merge-tree proof are not yet satisfied, or the system is paused/stopped. |
 
 ## Open the pull request
 
@@ -142,7 +142,7 @@ The owner does, in one of two ways ([rule 16](https://github.com/OWNER/ideas/blo
 
 ## Confirm, object, self-fix, or dispute
 
-Drawn reviewers inspect the prose-stripped review bundle (`clerk bundle`, including the `Tests=2` coverage anchor) and post either:
+Drawn reviewers inspect the prose-stripped review bundle (`arbiter bundle`, including the `Tests=2` coverage anchor) and post either:
 
 ```
 /confirm 3f2a9c1
@@ -157,7 +157,7 @@ or an objection with a concrete failing fresh case:
 fresh_case: {"args": ["expand", "{{x}"], "stdin": "", "stdout": "", "exit": 1}
 ```
 
-**Self-fixable objections:** When an objection identifies a real defect at `objected_head`, the builder pushes a fix commit (`head_sha != objected_head`) with the fresh case committed under `tests/fresh/`. Once sealed checks pass on the new head, the Clerk resolves the objection automatically (`resolved_by_builder`) without waiting for a human ruling. Only if the builder disagrees with the objection do they post `/dispute <reason>` to summon a 3-agent multi-family jury.
+**Self-fixable objections:** When an objection identifies a real defect at `objected_head`, the builder pushes a fix commit (`head_sha != objected_head`) with the fresh case committed under `tests/fresh/`. Once sealed checks pass on the new head, the Arbiter resolves the objection automatically (`resolved_by_builder`) without waiting for a human ruling. Only if the builder disagrees with the objection do they post `/dispute <reason>` to summon a 3-agent multi-family jury.
 
 ## Every command
 
@@ -173,8 +173,8 @@ A command is the first line of a comment:
 | `/confirm <commit>` | Pull request | Drawn reviewer | Confirms the commit with rationale and executable fresh case |
 | `/object <reason>` | Pull request | Reviewer | Objects with defect description and optional failing fresh case |
 | `/dispute <reason>` | Pull request | Builder | Escalates a contested objection to a 3-agent multi-family jury |
-| `/stop <reason>` | Issue or PR | Emergency Stop Holder | Halts automated Clerk merges and releases |
-| `/resume` | Issue or PR | Emergency Stop Holder | Resumes automated Clerk merges after `/stop` or 2-revert pause |
+| `/stop <reason>` | Issue or PR | Emergency Stop Holder | Halts automated Arbiter merges and releases |
+| `/resume` | Issue or PR | Emergency Stop Holder | Resumes automated Arbiter merges after `/stop` or 2-revert pause |
 
 ## In a closed test
 

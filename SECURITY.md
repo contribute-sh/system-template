@@ -31,7 +31,7 @@ Because GitHub does not execute GitHub Actions workflows inside an advisory temp
        "$IMAGE_REF" \
        /runner/check-all.sh
      ```
-   - Never run untrusted PoCs or advisory commits directly on a host holding GitHub, SSH, or Clerk App signing credentials.
+   - Never run untrusted PoCs or advisory commits directly on a host holding GitHub, SSH, or Arbiter App signing credentials.
    - Save the offline check transcript and compute its SHA-256 digest (`sha256sum transcript.log`) for the ledger audit record.
 
 3. **2-of-2 Human Sign-Off:**
@@ -42,7 +42,7 @@ Because GitHub does not execute GitHub Actions workflows inside an advisory temp
    - Publish the GitHub Security Advisory (GHSA) immediately and confirm `main-baseline.yml` records the new `main` commit baseline.
 
 5. **Immutable `embargo_merge` Ledger Record:**
-   - Immediately after `T=0`, append an `embargo_merge` event to `ledger.ndjson` on the orphan `ledger` branch and run `clerk reduce`:
+   - Immediately after `T=0`, append an `embargo_merge` event to `ledger.ndjson` on the orphan `ledger` branch and run `arbiter reduce`:
      ```json
      {
        "comment_id": 990001,

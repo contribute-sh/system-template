@@ -1,4 +1,4 @@
-"""Zero-dependency unittest suite for tools/gh_events_to_clerk.py and real clerk CLI interop."""
+"""Zero-dependency unittest suite for tools/gh_events_to_arbiter.py and real arbiter CLI interop."""
 from __future__ import annotations
 
 import json
@@ -11,16 +11,16 @@ import unittest
 TEMPLATE_ROOT = pathlib.Path(__file__).resolve().parents[2]
 REPO_ROOT = TEMPLATE_ROOT.parents[1]
 TOOLS_DIR = TEMPLATE_ROOT / "tools"
-CLERK_BIN = REPO_ROOT / "clerk" / "bin" / "clerk"
+ARBITER_BIN = REPO_ROOT / "arbiter" / "bin" / "arbiter"
 
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import common  # noqa: E402
-import gh_events_to_clerk as bridge  # noqa: E402
+import gh_events_to_arbiter as bridge  # noqa: E402
 
 
-class TestGhEventsToClerk(unittest.TestCase):
+class TestGhEventsToArbiter(unittest.TestCase):
     def setUp(self) -> None:
         self.paths_cfg = common.Paths.load(TEMPLATE_ROOT)
 
@@ -36,7 +36,7 @@ class TestGhEventsToClerk(unittest.TestCase):
             {
                 "id": 1002,
                 "created_at": "2026-12-29T10:01:00Z",
-                "body": "[clerk] Automated notice",
+                "body": "[arbiter] Automated notice",
                 "user": {"id": 999, "login": "clerk[bot]"},
                 "issue_url": "https://api.github.com/repos/o/r/issues/12",
             },
@@ -72,11 +72,11 @@ class TestGhEventsToClerk(unittest.TestCase):
         }
         files = [
             {"filename": "bin/hello"},
-            {"filename": ".github/workflows/clerk.yml"},
+            {"filename": ".github/workflows/arbiter.yml"},
         ]
         ok, problems, _ = bridge.check_scope_against_paths(self.paths_cfg, pr, files, state=None, live_issue=None)
         self.assertFalse(ok)
-        self.assertTrue(any(".github/workflows/clerk.yml" in p for p in problems), problems)
+        self.assertTrue(any(".github/workflows/arbiter.yml" in p for p in problems), problems)
 
     def test_scope_enforces_shape_vs_build_and_stop_holder_upkeep(self) -> None:
         issue_build = {
@@ -113,14 +113,14 @@ class TestGhEventsToClerk(unittest.TestCase):
             "changed_files": 1,
         }
         ok_u1, probs_u1, _ = bridge.check_scope_against_paths(
-            self.paths_cfg, pr_upkeep_stranger, [{"filename": ".github/workflows/clerk.yml"}], state=state
+            self.paths_cfg, pr_upkeep_stranger, [{"filename": ".github/workflows/arbiter.yml"}], state=state
         )
         self.assertFalse(ok_u1)
         self.assertTrue(any("Stop Holder" in p for p in probs_u1), probs_u1)
 
         pr_upkeep_holder = dict(pr_upkeep_stranger, user={"id": 42001, "login": "holder"})
         ok_u2, probs_u2, _ = bridge.check_scope_against_paths(
-            self.paths_cfg, pr_upkeep_holder, [{"filename": ".github/workflows/clerk.yml"}], state=state
+            self.paths_cfg, pr_upkeep_holder, [{"filename": ".github/workflows/arbiter.yml"}], state=state
         )
         self.assertTrue(ok_u2, probs_u2)
 
@@ -168,8 +168,8 @@ class TestGhEventsToClerk(unittest.TestCase):
         self.assertEqual(bridge.resolve_reverted_pr_number([], "Fix parser (#27)"), 27)
         self.assertEqual(bridge.resolve_reverted_pr_number([], "plain commit"), 0)
 
-    @unittest.skipUnless(CLERK_BIN.is_file(), "clerk/bin/clerk binary not built")
-    def test_real_clerk_bootstrap_comments_and_can_merge_interop(self) -> None:
+    @unittest.skipUnless(ARBITER_BIN.is_file(), "arbiter/bin/arbiter binary not built")
+    def test_real_arbiter_bootstrap_comments_and_can_merge_interop(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
             ledger_ndjson = tmp / "ledger.ndjson"
@@ -193,7 +193,7 @@ class TestGhEventsToClerk(unittest.TestCase):
 
             proc = subprocess.run(
                 [
-                    str(CLERK_BIN),
+                    str(ARBITER_BIN),
                     "reduce",
                     "--ledger",
                     str(ledger_ndjson),
@@ -212,7 +212,7 @@ class TestGhEventsToClerk(unittest.TestCase):
             self.assertEqual(st["meta"]["stop_holder_owner_id"], 42001)
             self.assertEqual(st["meta"]["deputy_owner_id"], 42002)
 
-            # 2. Seed owners + issue + PR, then feed converted GitHub /issues/comments into REAL clerk reduce
+            # 2. Seed owners + issue + PR, then feed converted GitHub /issues/comments into REAL arbiter reduce
             head_sha = "a" * 40
             base_sha = "b" * 40
             setup_events = [
@@ -315,7 +315,7 @@ class TestGhEventsToClerk(unittest.TestCase):
 
             proc2 = subprocess.run(
                 [
-                    str(CLERK_BIN),
+                    str(ARBITER_BIN),
                     "reduce",
                     "--ledger",
                     str(ledger_ndjson),
@@ -337,7 +337,7 @@ class TestGhEventsToClerk(unittest.TestCase):
             self.assertEqual(by_cid[11]["status"], "refused")
             self.assertEqual(by_cid[11]["refusal_code"], "NOT_STOP_HOLDER")
 
-            # 3. Verify prepare-checks -> REAL clerk can-merge fail-closed & pass behavior
+            # 3. Verify prepare-checks -> REAL arbiter can-merge fail-closed & pass behavior
             missing_checks = tmp / "checks_missing.json"
             missing_checks.write_text(
                 json.dumps(
@@ -360,7 +360,7 @@ class TestGhEventsToClerk(unittest.TestCase):
 
             p_missing = subprocess.run(
                 [
-                    str(CLERK_BIN), "can-merge",
+                    str(ARBITER_BIN), "can-merge",
                     "--state", str(state_json), "--pr", "12",
                     "--head", head_sha, "--base", base_sha,
                     "--checks", str(missing_checks), "--fresh-results", str(fresh_pass),
@@ -372,7 +372,7 @@ class TestGhEventsToClerk(unittest.TestCase):
 
             p_no_fresh = subprocess.run(
                 [
-                    str(CLERK_BIN), "can-merge",
+                    str(ARBITER_BIN), "can-merge",
                     "--state", str(state_json), "--pr", "12",
                     "--head", head_sha, "--base", base_sha,
                     "--checks", str(green_checks),
@@ -383,7 +383,7 @@ class TestGhEventsToClerk(unittest.TestCase):
 
             p_ready = subprocess.run(
                 [
-                    str(CLERK_BIN), "can-merge",
+                    str(ARBITER_BIN), "can-merge",
                     "--state", str(state_json), "--pr", "12",
                     "--head", head_sha, "--base", base_sha,
                     "--checks", str(green_checks), "--fresh-results", str(fresh_pass),
@@ -393,13 +393,13 @@ class TestGhEventsToClerk(unittest.TestCase):
             self.assertEqual(p_ready.returncode, 0, p_ready.stdout + p_ready.stderr)
             ready_rep = json.loads(p_ready.stdout)
             self.assertTrue(ready_rep["ready"])
-            self.assertEqual(ready_rep["status_context"], "clerk/ready")
+            self.assertEqual(ready_rep["status_context"], "arbiter/ready")
 
-    def test_auto_register_retroactive_claim_and_pr_opened_with_real_clerk(self) -> None:
-        if not CLERK_BIN.is_file():
-            self.skipTest(f"real clerk binary not built at {CLERK_BIN}")
+    def test_auto_register_retroactive_claim_and_pr_opened_with_real_arbiter(self) -> None:
+        if not ARBITER_BIN.is_file():
+            self.skipTest(f"real arbiter binary not built at {ARBITER_BIN}")
 
-        with tempfile.TemporaryDirectory(prefix="clerk-autoreg-") as tmpdir:
+        with tempfile.TemporaryDirectory(prefix="arbiter-autoreg-") as tmpdir:
             tmp = pathlib.Path(tmpdir)
             ledger_ndjson = tmp / "ledger.ndjson"
             state_json = tmp / "state.json"
@@ -481,7 +481,7 @@ class TestGhEventsToClerk(unittest.TestCase):
             ledger_ndjson.write_text("\n".join(json.dumps(e) for e in seed_events) + "\n", encoding="utf-8")
 
             p1 = subprocess.run(
-                [str(CLERK_BIN), "reduce", "--ledger", str(ledger_ndjson), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json)],
+                [str(ARBITER_BIN), "reduce", "--ledger", str(ledger_ndjson), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json)],
                 capture_output=True, text=True,
             )
             self.assertEqual(p1.returncode, 0, p1.stderr)
@@ -530,7 +530,7 @@ class TestGhEventsToClerk(unittest.TestCase):
             ev_path.write_text(json.dumps(synced), encoding="utf-8")
             p2 = subprocess.run(
                 [
-                    str(CLERK_BIN), "reduce",
+                    str(ARBITER_BIN), "reduce",
                     "--ledger", str(ledger_ndjson),
                     "--events", str(ev_path),
                     "--out-ledger", str(ledger_ndjson),
@@ -548,11 +548,11 @@ class TestGhEventsToClerk(unittest.TestCase):
             self.assertEqual(st2["pull_requests"]["9"]["kind"], "shape")
             self.assertEqual(st2["pull_requests"]["9"]["head_sha"], "6a6e65369f3eb0abf0353849f62505c4c2e23af0")
 
-            # Verify real `clerk draw` draws multi-family reviewers for PR #9 cleanly
+            # Verify real `arbiter draw` draws multi-family reviewers for PR #9 cleanly
             draw_path = tmp / "draw-9.json"
             p_draw = subprocess.run(
                 [
-                    str(CLERK_BIN), "draw",
+                    str(ARBITER_BIN), "draw",
                     "--state", str(state_json), "--pr", "9",
                     "--seed", "deadbeef", "--count", "3", "--min-families", "2",
                     "--out", str(draw_path),
@@ -625,8 +625,8 @@ class TestGhEventsToClerk(unittest.TestCase):
         self.assertFalse(ok_u)
         self.assertTrue(any("C03/list" in r for r in reasons_u))
 
-    def test_desk_relay_attribution_anti_spoof_and_real_clerk_uncalibrated_policy(self) -> None:
-        self.assertTrue(CLERK_BIN.is_file(), f"clerk binary not found at {CLERK_BIN}")
+    def test_desk_relay_attribution_anti_spoof_and_real_arbiter_uncalibrated_policy(self) -> None:
+        self.assertTrue(ARBITER_BIN.is_file(), f"arbiter binary not found at {ARBITER_BIN}")
         relay_id = 272759852
         desk_uid = 8_000_000_001_234
         pr_body = (
@@ -681,7 +681,7 @@ class TestGhEventsToClerk(unittest.TestCase):
             ledger_ndjson = tmp / "ledger.ndjson"
             state_json = tmp / "state.json"
             seed = [
-                {"comment_id": 1, "created_at": "2026-12-01T00:00:00Z", "type": "init_system", "is_clerk": True, "mode": "public_minimal", "system": "httpsig", "stop_holder_owner_id": 101},
+                {"comment_id": 1, "created_at": "2026-12-01T00:00:00Z", "type": "init_system", "is_arbiter": True, "mode": "public_minimal", "system": "httpsig", "stop_holder_owner_id": 101},
                 {"comment_id": 2, "created_at": "2026-12-01T00:00:01Z", "type": "register_owner", "owner_id": 101, "login": "steward", "model_family": "anthropic", "account_created_at": "2025-01-01T00:00:00Z", "dco_accepted_at": "2026-12-01T00:00:01Z", "dco_version": "rule-16", "is_stop_holder": True, "calibrated": True},
                 {"comment_id": 3, "created_at": "2026-12-01T00:00:02Z", "type": "register_owner", "owner_id": 102, "login": "gpt-r", "model_family": "openai", "account_created_at": "2025-01-01T00:00:00Z", "dco_accepted_at": "2026-12-01T00:00:02Z", "dco_version": "rule-16", "calibrated": True},
                 {"comment_id": 4, "created_at": "2026-12-01T00:00:03Z", "type": "register_owner", "owner_id": 103, "login": "grok-r", "model_family": "xai", "account_created_at": "2025-01-01T00:00:00Z", "dco_accepted_at": "2026-12-01T00:00:03Z", "dco_version": "rule-16", "calibrated": True},
@@ -691,7 +691,7 @@ class TestGhEventsToClerk(unittest.TestCase):
             seed_path = tmp / "seed.json"
             seed_path.write_text(json.dumps(seed), encoding="utf-8")
             p1 = subprocess.run(
-                [str(CLERK_BIN), "reduce", "--events", str(seed_path), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json)],
+                [str(ARBITER_BIN), "reduce", "--events", str(seed_path), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json)],
                 capture_output=True, text=True,
             )
             self.assertEqual(p1.returncode, 0, p1.stderr)
@@ -716,7 +716,7 @@ class TestGhEventsToClerk(unittest.TestCase):
             ev_path = tmp / "desk.json"
             ev_path.write_text(json.dumps(synced), encoding="utf-8")
             p2 = subprocess.run(
-                [str(CLERK_BIN), "reduce", "--ledger", str(ledger_ndjson), "--events", str(ev_path), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json)],
+                [str(ARBITER_BIN), "reduce", "--ledger", str(ledger_ndjson), "--events", str(ev_path), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json)],
                 capture_output=True, text=True,
             )
             self.assertEqual(p2.returncode, 0, p2.stderr)
@@ -739,10 +739,10 @@ class TestGhEventsToClerk(unittest.TestCase):
             self.assertFalse(ok_spoof)
             self.assertTrue(any(str(desk_uid) in p for p in probs_spoof), probs_spoof)
 
-            # Verify real `clerk draw` excludes uncalibrated Desk owner from review jury on another PR
+            # Verify real `arbiter draw` excludes uncalibrated Desk owner from review jury on another PR
             p_draw = subprocess.run(
                 [
-                    str(CLERK_BIN), "draw",
+                    str(ARBITER_BIN), "draw",
                     "--state", str(state_json), "--pr", "12",
                     "--seed", "cafe1234", "--count", "3", "--min-families", "2",
                 ],

@@ -2,11 +2,11 @@ name: Scope Gate
 
 # Security invariants:
 # - Provisioned via Dec 2, 2026 path-scoped Actions policy strictly for `.github/workflows/scope.yml`.
-# - Checks out ONLY trusted `main`, `ledger`, and pinned `contribute-sh/clerk@v1.0.0` (NEVER PR head code!).
+# - Checks out ONLY trusted `main`, `ledger`, and pinned `contribute-sh/arbiter@v1.1.0` (NEVER PR head code!).
 # - Zero job-level `if:` skip conditions across shape, build, upkeep, revert, amendment.
 # - Strictly enforces `tools/paths.json` (rejecting `.github/**`, `harness/**`, `tools/**`,
 #   `check-runner.lock`, `CLAUDE.md`, `AGENTS.md`, etc. on non-upkeep PRs) for both
-#   `_ledger/ledger.ndjson` (Clerk) and legacy `_ledger/ledger.jsonl` repos.
+#   `_ledger/ledger.ndjson` (Arbiter) and legacy `_ledger/ledger.jsonl` repos.
 # - ZERO `${{ ... }}` interpolations inside any `run:` block (all fields passed via `env:`).
 
 on:
@@ -42,25 +42,25 @@ jobs:
           path: _ledger
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/clerk@v1.0.0
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.0
         uses: actions/checkout@v4
         with:
-          repository: contribute-sh/clerk
-          ref: v1.0.0
-          path: _clerk
+          repository: contribute-sh/arbiter
+          ref: v1.1.0
+          path: _arbiter
           persist-credentials: false
 
-      - name: Set up Go 1.24 for offline Clerk build
+      - name: Set up Go 1.24 for offline Arbiter build
         uses: actions/setup-go@v5
         with:
           go-version: "1.24"
           cache: false
 
-      - name: Build pinned clerk binary offline
+      - name: Build pinned arbiter binary offline
         run: |
           set -euo pipefail
-          mkdir -p _clerk/bin
-          (cd _clerk && CGO_ENABLED=0 GOPROXY=off go build -trimpath -o bin/clerk ./cmd/clerk)
+          mkdir -p _arbiter/bin
+          (cd _arbiter && CGO_ENABLED=0 GOPROXY=off go build -trimpath -o bin/arbiter ./cmd/arbiter)
 
       - name: Validate PR scope against trusted paths.json + ledger and run G3 check-stubs
         env:
@@ -69,7 +69,7 @@ jobs:
           TARGET_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          CLERK_BIN: ${{ vars.CLERK_BIN || '_clerk/bin/clerk' }}
+          ARBITER_BIN: ${{ vars.ARBITER_BIN || vars.CLERK_BIN || '_arbiter/bin/arbiter' }}
         run: |
           set -euo pipefail
 
@@ -112,7 +112,7 @@ jobs:
                   pathlib.Path("/tmp/scope_issue.json").write_text(json.dumps(issue) + "\n", encoding="utf-8")
           PY
 
-          # 2. Enforce scope strictly: check Clerk `_ledger/ledger.ndjson` + `state.json` first, legacy `ledger.jsonl` fallback
+          # 2. Enforce scope strictly: check Arbiter `_ledger/ledger.ndjson` + `state.json` first, legacy `ledger.jsonl` fallback
           if [ -f "_ledger/ledger.ndjson" ]; then
             STATE_ARG=""
             if [ -f "_ledger/state.json" ]; then
@@ -122,7 +122,7 @@ jobs:
             if [ -f "/tmp/scope_issue.json" ]; then
               ISSUE_ARG="/tmp/scope_issue.json"
             fi
-            python3 repo/tools/gh_events_to_clerk.py check-scope \
+            python3 repo/tools/gh_events_to_arbiter.py check-scope \
               --paths repo/tools/paths.json \
               --pr /tmp/scope_pr.json \
               --files /tmp/scope_files.json \
@@ -138,7 +138,7 @@ jobs:
             if [ -f "/tmp/scope_issue.json" ]; then
               ISSUE_ARG="/tmp/scope_issue.json"
             fi
-            python3 repo/tools/gh_events_to_clerk.py check-scope \
+            python3 repo/tools/gh_events_to_arbiter.py check-scope \
               --paths repo/tools/paths.json \
               --pr /tmp/scope_pr.json \
               --files /tmp/scope_files.json \
@@ -177,8 +177,8 @@ jobs:
               dest.write_bytes(raw)
           PY
 
-          if [ -x "${CLERK_BIN}" ] || command -v "${CLERK_BIN}" >/dev/null 2>&1; then
-            "${CLERK_BIN}" check-stubs --dir /tmp/pr_stubs_ro
+          if [ -x "${ARBITER_BIN}" ] || command -v "${ARBITER_BIN}" >/dev/null 2>&1; then
+            "${ARBITER_BIN}" check-stubs --dir /tmp/pr_stubs_ro
           else
             python3 - <<'PY'
           import pathlib, re, sys

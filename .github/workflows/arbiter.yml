@@ -1,16 +1,16 @@
-name: Clerk
+name: Arbiter
 
-# Automated 6-primitive Clerk workflow (replaces manual visit.py):
-# - Serialized via `concurrency: { group: clerk-ledger, cancel-in-progress: false }` so bursts never drop commands.
+# Automated 6-primitive Arbiter workflow (replaces manual visit.py):
+# - Serialized via `concurrency: { group: arbiter-ledger, cancel-in-progress: false }` so bursts never drop commands.
 # - NEVER triggers on `pull_request_target` and NEVER executes untrusted PR code on the host (only trusted `main` + `ledger`).
-# - Checks out pinned `contribute-sh/clerk@v1.0.0` and `contribute-sh/check-runner@v1.0.0` natively in Actions.
-# - Converts GitHub REST comments to canonical Clerk Event JSON via `tools/gh_events_to_clerk.py`,
-#   runs `clerk reduce` atomically (#6), draws 3 multi-family reviewers (`clerk draw`, G2),
-#   builds prose-stripped review bundles (`clerk bundle`, strip_prose=True + Tests=2, G1),
+# - Checks out pinned `contribute-sh/arbiter@v1.1.0` and `contribute-sh/check-runner@v1.0.0` natively in Actions.
+# - Converts GitHub REST comments to canonical Arbiter Event JSON via `tools/gh_events_to_arbiter.py`,
+#   runs `arbiter reduce` atomically (#6), draws 3 multi-family reviewers (`arbiter draw`, G2),
+#   builds prose-stripped review bundles (`arbiter bundle`, strip_prose=True + Tests=2, G1),
 #   executes reviewer fresh cases strictly via sealed `run_sealed_cases.py` (never faked),
-#   publishes the single required `clerk/ready` commit status (#7), auto-merges via Clerk App token
-#   (`CLERK_APP_ID` / `CLERK_APP_PRIVATE_KEY`, NEVER `GITHUB_TOKEN`), auto-reverts red `main`
-#   with the real resolved PR number, and runs `clerk check-release` + automated release tagging (#15, #17).
+#   publishes the single required `arbiter/ready` commit status (#7), auto-merges via Arbiter App token
+#   (`ARBITER_APP_ID` / `ARBITER_APP_PRIVATE_KEY`, NEVER `GITHUB_TOKEN`), auto-reverts red `main`
+#   with the real resolved PR number, and runs `arbiter check-release` + automated release tagging (#15, #17).
 # - ZERO `${{ ... }}` interpolations inside any `run:` block (all values passed strictly via `env:`).
 
 on:
@@ -26,7 +26,7 @@ on:
   workflow_dispatch: {}
 
 concurrency:
-  group: clerk-ledger
+  group: arbiter-ledger
   cancel-in-progress: false
 
 permissions:
@@ -37,17 +37,17 @@ permissions:
   checks: read
 
 jobs:
-  clerk:
-    name: clerk
+  arbiter:
+    name: arbiter
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Mint Clerk GitHub App installation token (never GITHUB_TOKEN for merges/tags)
-        id: clerk-app-token
+      - name: Mint Arbiter GitHub App installation token (never GITHUB_TOKEN for merges/tags)
+        id: arbiter-app-token
         uses: actions/create-github-app-token@v1
         with:
-          app-id: ${{ secrets.CLERK_APP_ID }}
-          private-key: ${{ secrets.CLERK_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.ARBITER_APP_ID || secrets.CLERK_APP_ID }}
+          private-key: ${{ secrets.ARBITER_APP_PRIVATE_KEY || secrets.CLERK_APP_PRIVATE_KEY }}
 
       - name: Checkout trusted main with full history (NEVER PR head code)
         uses: actions/checkout@v4
@@ -55,7 +55,7 @@ jobs:
           ref: main
           path: repo
           fetch-depth: 0
-          token: ${{ steps.clerk-app-token.outputs.token }}
+          token: ${{ steps.arbiter-app-token.outputs.token }}
 
       - name: Checkout orphan ledger branch with full history
         uses: actions/checkout@v4
@@ -63,14 +63,14 @@ jobs:
           ref: ledger
           path: _ledger
           fetch-depth: 0
-          token: ${{ steps.clerk-app-token.outputs.token }}
+          token: ${{ steps.arbiter-app-token.outputs.token }}
 
-      - name: Checkout pinned contribute-sh/clerk@v1.0.0
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.0
         uses: actions/checkout@v4
         with:
-          repository: contribute-sh/clerk
-          ref: v1.0.0
-          path: _clerk
+          repository: contribute-sh/arbiter
+          ref: v1.1.0
+          path: _arbiter
           persist-credentials: false
 
       - name: Checkout pinned contribute-sh/check-runner@v1.0.0
@@ -81,30 +81,30 @@ jobs:
           path: _check-runner
           persist-credentials: false
 
-      - name: Set up Go 1.24 for offline Clerk and Stage-0 AST checker build
+      - name: Set up Go 1.24 for offline Arbiter and Stage-0 AST checker build
         uses: actions/setup-go@v5
         with:
           go-version: "1.24"
           cache: false
 
-      - name: Build pinned clerk and Stage-0 Go AST checker offline
+      - name: Build pinned arbiter and Stage-0 Go AST checker offline
         run: |
           set -euo pipefail
-          mkdir -p _clerk/bin
-          (cd _clerk && CGO_ENABLED=0 GOPROXY=off go build -trimpath -o bin/clerk ./cmd/clerk)
+          mkdir -p _arbiter/bin
+          (cd _arbiter && CGO_ENABLED=0 GOPROXY=off go build -trimpath -o bin/arbiter ./cmd/arbiter)
           CGO_ENABLED=0 GOPROXY=off go build -trimpath -buildvcs=false \
             -o _check-runner/runner/go_ast_check \
             _check-runner/runner/go_ast_check.go
 
-      - name: Run atomic clerk reduce, reviewer draw, prose-stripped bundle, clerk/ready, auto-merge, auto-revert, and release gate
+      - name: Run atomic arbiter reduce, reviewer draw, prose-stripped bundle, arbiter/ready, auto-merge, auto-revert, and release gate
         env:
-          CLERK_TOKEN: ${{ steps.clerk-app-token.outputs.token }}
+          ARBITER_TOKEN: ${{ steps.arbiter-app-token.outputs.token }}
           TARGET_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_ID: ${{ github.run_id }}
           MAIN_SHA: ${{ github.sha }}
-          CLERK_BIN: ${{ vars.CLERK_BIN || '_clerk/bin/clerk' }}
-          CLERK_AUTOMERGE: ${{ vars.CLERK_AUTOMERGE || 'true' }}
+          ARBITER_BIN: ${{ vars.ARBITER_BIN || vars.CLERK_BIN || '_arbiter/bin/arbiter' }}
+          ARBITER_AUTOMERGE: ${{ vars.ARBITER_AUTOMERGE || vars.CLERK_AUTOMERGE || 'true' }}
           RUN_SEALED_CASES: ${{ vars.RUN_SEALED_CASES_SCRIPT || '_check-runner/scripts/run_sealed_cases.py' }}
           SEALED_GO_PKG: ${{ vars.SEALED_GO_PKG || '' }}
         run: |
@@ -115,7 +115,7 @@ jobs:
           import datetime as dt, json, os, pathlib, urllib.parse, urllib.request
 
           repo = os.environ["TARGET_REPO"]
-          token = os.environ["CLERK_TOKEN"]
+          token = os.environ["ARBITER_TOKEN"]
           state_path = pathlib.Path("_ledger/state.json")
           ledger_path = pathlib.Path("_ledger/ledger.ndjson")
           st = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
@@ -187,7 +187,7 @@ jobs:
               try:
                   users.append(gh_get(f"https://api.github.com/users/{urllib.parse.quote(login, safe='')}"))
               except Exception as exc:
-                  print(f"[clerk] Warning: failed to fetch user profile for {login}: {exc}")
+                  print(f"[arbiter] Warning: failed to fetch user profile for {login}: {exc}")
 
           pathlib.Path("/tmp/raw_gh_repo_id.txt").write_text(str(repo_id) + "\n", encoding="utf-8")
           pathlib.Path("/tmp/raw_gh_comments.json").write_text(json.dumps(comments, indent=2) + "\n", encoding="utf-8")
@@ -197,13 +197,13 @@ jobs:
           pathlib.Path("/tmp/raw_gh_pr_files.json").write_text(json.dumps(pr_files, indent=2) + "\n", encoding="utf-8")
           pathlib.Path("/tmp/raw_gh_users.json").write_text(json.dumps(users, indent=2) + "\n", encoding="utf-8")
           print(
-              f"[clerk] Drained {len(comments)} comment(s), {len(open_prs)} open PR(s) "
+              f"[arbiter] Drained {len(comments)} comment(s), {len(open_prs)} open PR(s) "
               f"({len(all_prs)} recent), {len(open_issues)} open issue(s), {len(users)} candidate user(s)"
           )
           PY
 
           REPO_ID="$(tr -d '[:space:]' < /tmp/raw_gh_repo_id.txt)"
-          python3 repo/tools/gh_events_to_clerk.py sync-github-events \
+          python3 repo/tools/gh_events_to_arbiter.py sync-github-events \
             --comments /tmp/raw_gh_comments.json \
             --prs /tmp/raw_gh_all_prs.json \
             --issues /tmp/raw_gh_issues.json \
@@ -213,28 +213,28 @@ jobs:
             --pr-files /tmp/raw_gh_pr_files.json \
             --paths repo/tools/paths.json \
             --repo-id "${REPO_ID:-0}" \
-            --out /tmp/clerk_events.json
+            --out /tmp/arbiter_events.json
 
-          "${CLERK_BIN}" reduce \
+          "${ARBITER_BIN}" reduce \
             --ledger _ledger/ledger.ndjson \
-            --events /tmp/clerk_events.json \
+            --events /tmp/arbiter_events.json \
             --out-ledger _ledger/ledger.ndjson \
             --out-state _ledger/state.json \
             --redraw-hours 6
 
           # 2. For each open PR: draw 3 multi-family reviewers (+ idempotent PR comment), build prose-stripped bundle,
           #    normalize real GitHub check runs (all 5 required checks), record checks_reported, execute reviewer fresh
-          #    cases via sealed runner, evaluate `clerk can-merge`, publish `clerk/ready`, and auto-merge via Clerk App token (#7)
+          #    cases via sealed runner, evaluate `arbiter can-merge`, publish `arbiter/ready`, and auto-merge via Arbiter App token (#7)
           python3 - <<'PY'
           import datetime as dt, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, urllib.request
 
           sys.path.insert(0, str(pathlib.Path("repo/tools").resolve()))
-          import gh_events_to_clerk as bridge
+          import gh_events_to_arbiter as bridge
 
           repo = os.environ["TARGET_REPO"]
-          token = os.environ["CLERK_TOKEN"]
-          clerk_bin = os.environ["CLERK_BIN"]
-          automerge = os.environ["CLERK_AUTOMERGE"].lower() == "true"
+          token = os.environ["ARBITER_TOKEN"]
+          arbiter_bin = os.environ["ARBITER_BIN"]
+          automerge = os.environ["ARBITER_AUTOMERGE"].lower() == "true"
           sealed_script = os.environ["RUN_SEALED_CASES"]
           sealed_go_pkg = os.environ.get("SEALED_GO_PKG", "").strip()
           pulled_image = False
@@ -275,11 +275,11 @@ jobs:
           def reduce_followup(events):
               if not events:
                   return
-              ev_path = pathlib.Path("/tmp/clerk_followup_events.json")
+              ev_path = pathlib.Path("/tmp/arbiter_followup_events.json")
               ev_path.write_text(json.dumps(events, indent=2) + "\n", encoding="utf-8")
               subprocess.run(
                   [
-                      clerk_bin, "reduce",
+                      arbiter_bin, "reduce",
                       "--ledger", "_ledger/ledger.ndjson",
                       "--events", str(ev_path),
                       "--out-ledger", "_ledger/ledger.ndjson",
@@ -312,7 +312,7 @@ jobs:
               checks_path = pathlib.Path(f"/tmp/checks-{num}.json")
               subprocess.run(
                   [
-                      "python3", "repo/tools/gh_events_to_clerk.py", "prepare-checks",
+                      "python3", "repo/tools/gh_events_to_arbiter.py", "prepare-checks",
                       "--head-sha", head_sha,
                       "--check-runs", str(raw_runs_path),
                       "--out", str(checks_path),
@@ -355,7 +355,7 @@ jobs:
                   draw_path.unlink()
               subprocess.run(
                   [
-                      clerk_bin, "draw",
+                      arbiter_bin, "draw",
                       "--state", "_ledger/state.json",
                       "--pr", num,
                       "--seed", seed,
@@ -378,13 +378,14 @@ jobs:
                               created_at=now_iso,
                           )
                       )
-                      marker = f"<!-- clerk-draw:pr={num}:sha={head_sha[:12]} -->"
+                      marker = f"<!-- arbiter-draw:pr={num}:sha={head_sha[:12]} -->"
+                      legacy_marker = f"<!-- clerk-draw:pr={num}:sha={head_sha[:12]} -->"
                       existing_comments = gh("GET", f"repos/{repo}/issues/{num}/comments?per_page=100")
-                      if not any(marker in str(c.get("body") or "") for c in existing_comments):
+                      if not any((marker in str(c.get("body") or "") or legacy_marker in str(c.get("body") or "")) for c in existing_comments):
                           rlist = ", ".join(f"`{r['login']}` ({r['model_family']})" for r in reviewers)
                           req_confs = 2 if str(pr_rec.get("kind") or "") in ("shape", "upkeep") else 1
                           comment_body = (
-                              f"[clerk] Drawn reviewers for PR #{num} at `{head_sha[:12]}` "
+                              f"[arbiter] Drawn reviewers for PR #{num} at `{head_sha[:12]}` "
                               f"(needs {req_confs} confirmation(s), multi-family={draw_res.get('multi_family_satisfied')}): "
                               f"{rlist}\n\n"
                               f"Review strictly from the prose-stripped diff and clause spec inside `check-runner`, "
@@ -392,12 +393,12 @@ jobs:
                               f"{marker}\n"
                           )
                           gh("POST", f"repos/{repo}/issues/{num}/comments", {"body": comment_body})
-                          print(f"[clerk] Posted reviewer draw comment on PR #{num}: {rlist}")
+                          print(f"[arbiter] Posted reviewer draw comment on PR #{num}: {rlist}")
 
               # Build mandatory prose-stripped review bundle (G1: strip_prose=True + Tests=2 anchor)
               subprocess.run(
                   [
-                      clerk_bin, "bundle",
+                      arbiter_bin, "bundle",
                       "--repo", "repo",
                       "--base", base_sha,
                       "--head", head_sha,
@@ -412,7 +413,7 @@ jobs:
               shutil.rmtree(fresh_cases_dir, ignore_errors=True)
               extract_proc = subprocess.run(
                   [
-                      "python3", "repo/tools/gh_events_to_clerk.py", "extract-fresh-cases",
+                      "python3", "repo/tools/gh_events_to_arbiter.py", "extract-fresh-cases",
                       "--state", "_ledger/state.json",
                       "--pr", num,
                       "--out-dir", str(fresh_cases_dir),
@@ -428,7 +429,7 @@ jobs:
 
               if fresh_meta.get("total_fresh", 0) > 0 and pathlib.Path(sealed_script).is_file():
                   ensure_pinned_image_pulled()
-                  with tempfile.TemporaryDirectory(prefix=f"clerk-pr-{num}-") as pr_stage:
+                  with tempfile.TemporaryDirectory(prefix=f"arbiter-pr-{num}-") as pr_stage:
                       subprocess.run(
                           ["git", "-C", "repo", "worktree", "add", "--detach", pr_stage, head_sha],
                           check=True,
@@ -451,9 +452,9 @@ jobs:
                       finally:
                           subprocess.run(["git", "-C", "repo", "worktree", "remove", "--force", pr_stage], check=False)
 
-              # Evaluate single `clerk/ready` gate (fail-closed if fresh cases exist without executed sealed report)
+              # Evaluate single `arbiter/ready` gate (fail-closed if fresh cases exist without executed sealed report)
               can_merge_cmd = [
-                  clerk_bin, "can-merge",
+                  arbiter_bin, "can-merge",
                   "--state", "_ledger/state.json",
                   "--repo", "repo",
                   "--pr", num,
@@ -466,9 +467,9 @@ jobs:
 
               proc = subprocess.run(can_merge_cmd, capture_output=True, text=True, check=False)
               ready = proc.returncode == 0
-              print(f"[clerk] can-merge PR #{num} rc={proc.returncode}: {(proc.stdout or proc.stderr).strip()}")
+              print(f"[arbiter] can-merge PR #{num} rc={proc.returncode}: {(proc.stdout or proc.stderr).strip()}")
               status_state = "success" if ready else "pending"
-              desc = "All Clerk gates passed (clerk/ready)"
+              desc = "All Arbiter gates passed (arbiter/ready)"
               if not ready:
                   try:
                       rep = json.loads(proc.stdout)
@@ -479,7 +480,7 @@ jobs:
               gh(
                   "POST",
                   f"repos/{repo}/statuses/{head_sha}",
-                  {"state": status_state, "context": "clerk/ready", "description": desc[:140]},
+                  {"state": status_state, "context": "arbiter/ready", "description": desc[:140]},
               )
 
               if ready and automerge:
@@ -500,7 +501,7 @@ jobs:
                               created_at=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                           )
                       )
-                  print(f"[clerk] Auto-merged PR #{num} at {head_sha[:7]} (merge={merge_sha[:7]}) via Clerk App token")
+                  print(f"[arbiter] Auto-merged PR #{num} at {head_sha[:7]} (merge={merge_sha[:7]}) via Arbiter App token")
 
           reduce_followup(followup_events)
           PY
@@ -508,11 +509,11 @@ jobs:
           # 3. Persist updated append-only ledger branch atomically (rebase retry, fail loudly if all 5 attempts fail)
           (
             cd _ledger
-            git config user.name "contribute-sh-clerk[bot]"
-            git config user.email "contribute-sh-clerk[bot]@users.noreply.github.com"
+            git config user.name "contribute-sh-arbiter[bot]"
+            git config user.email "contribute-sh-arbiter[bot]@users.noreply.github.com"
             git add ledger.ndjson state.json
             if ! git diff --cached --quiet; then
-              git commit -m "clerk: atomic reduce run ${RUN_ID}"
+              git commit -m "arbiter: atomic reduce run ${RUN_ID}"
               PUSHED="false"
               for attempt in 1 2 3 4 5; do
                 if git push origin HEAD:ledger; then
@@ -537,16 +538,16 @@ jobs:
           import json, os, pathlib, subprocess, urllib.request
 
           repo = os.environ["TARGET_REPO"]
-          token = os.environ["CLERK_TOKEN"]
+          token = os.environ["ARBITER_TOKEN"]
           main_sha = os.environ["MAIN_SHA"]
           parent_sha = os.environ["PARENT_SHA"]
-          automerge = os.environ["CLERK_AUTOMERGE"].lower() == "true"
+          automerge = os.environ["ARBITER_AUTOMERGE"].lower() == "true"
 
           cur = json.loads(pathlib.Path(f"_ledger/baselines/{main_sha}.json").read_text(encoding="utf-8")).get("cases", {})
           prev = json.loads(pathlib.Path(f"_ledger/baselines/{parent_sha}.json").read_text(encoding="utf-8")).get("cases", {})
           regressed = sorted(c for c, s in prev.items() if s == "pass" and cur.get(c) != "pass")
           if regressed:
-              print(f"[clerk] RED MAIN DETECTED on {main_sha[:7]}: regressed cases = {regressed}; opening auto-revert")
+              print(f"[arbiter] RED MAIN DETECTED on {main_sha[:7]}: regressed cases = {regressed}; opening auto-revert")
               pathlib.Path("/tmp/red_main.json").write_text(
                   json.dumps({"main_sha": main_sha, "parent_sha": parent_sha, "regressed": regressed}) + "\n",
                   encoding="utf-8",
@@ -566,7 +567,7 @@ jobs:
                   commit_msg = subprocess.check_output(["git", "-C", "repo", "log", "-1", "--pretty=%B", main_sha], text=True)
                   res_proc = subprocess.run(
                       [
-                          "python3", "repo/tools/gh_events_to_clerk.py", "resolve-reverted-pr",
+                          "python3", "repo/tools/gh_events_to_arbiter.py", "resolve-reverted-pr",
                           "--pulls", "/tmp/commit_pulls.json",
                           "--commit-msg", commit_msg,
                       ],
@@ -578,17 +579,17 @@ jobs:
                   if reverted_pr <= 0:
                       raise SystemExit(f"ERROR: could not resolve merged PR number for red main commit {main_sha}")
 
-                  branch = f"clerk-revert-{reverted_pr}-{main_sha[:7]}"
-                  subprocess.run(["git", "-C", "repo", "config", "user.name", "contribute-sh-clerk[bot]"], check=True)
-                  subprocess.run(["git", "-C", "repo", "config", "user.email", "contribute-sh-clerk[bot]@users.noreply.github.com"], check=True)
+                  branch = f"arbiter-revert-{reverted_pr}-{main_sha[:7]}"
+                  subprocess.run(["git", "-C", "repo", "config", "user.name", "contribute-sh-arbiter[bot]"], check=True)
+                  subprocess.run(["git", "-C", "repo", "config", "user.email", "contribute-sh-arbiter[bot]@users.noreply.github.com"], check=True)
                   subprocess.run(["git", "-C", "repo", "switch", "-c", branch, main_sha], check=True)
                   parents = subprocess.check_output(["git", "-C", "repo", "rev-list", "--parents", "-n", "1", main_sha], text=True).split()
                   revert_cmd = ["git", "-C", "repo", "revert", "--no-edit"] + (["-m", "1"] if len(parents) > 2 else []) + [main_sha]
                   subprocess.run(revert_cmd, check=True)
                   subprocess.run(["git", "-C", "repo", "push", "origin", branch], check=True)
                   body = (
-                      f"Issue: #\nUpkeep:\nReverts: #{reverted_pr}\nAgent: clerk\nModel: deterministic\n\n"
-                      f"Automated Clerk revert of PR #{reverted_pr} (`{main_sha[:7]}`) after red main baseline regression: {', '.join(regressed)}.\n"
+                      f"Issue: #\nUpkeep:\nReverts: #{reverted_pr}\nAgent: arbiter\nModel: deterministic\n\n"
+                      f"Automated Arbiter revert of PR #{reverted_pr} (`{main_sha[:7]}`) after red main baseline regression: {', '.join(regressed)}.\n"
                   )
                   payload = json.dumps({"title": f"Revert #{reverted_pr} (red main {main_sha[:7]})", "head": branch, "base": "main", "body": body}).encode("utf-8")
                   req = urllib.request.Request(
@@ -599,24 +600,24 @@ jobs:
                   )
                   with urllib.request.urlopen(req, timeout=30) as resp:
                       created = json.loads(resp.read().decode("utf-8"))
-                  print(f"[clerk] Opened auto-revert PR #{created.get('number')} reverting #{reverted_pr} ({main_sha[:7]})")
+                  print(f"[arbiter] Opened auto-revert PR #{created.get('number')} reverting #{reverted_pr} ({main_sha[:7]})")
           PY
               fi
             fi
 
             if [ ! -f /tmp/red_main.json ] && [ -f _ledger/trials.json ]; then
-              if "${CLERK_BIN}" check-release \
+              if "${ARBITER_BIN}" check-release \
                 --repo repo \
                 --state _ledger/state.json \
                 --trials _ledger/trials.json \
                 --soak-hours 72; then
                 TAG="v$(tr -d '[:space:]' < repo/VERSION)"
                 if ! git -C repo rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
-                  git -C repo config user.name "contribute-sh-clerk[bot]"
-                  git -C repo config user.email "contribute-sh-clerk[bot]@users.noreply.github.com"
-                  git -C repo tag -a "${TAG}" -m "Automated Clerk release ${TAG}"
+                  git -C repo config user.name "contribute-sh-arbiter[bot]"
+                  git -C repo config user.email "contribute-sh-arbiter[bot]@users.noreply.github.com"
+                  git -C repo tag -a "${TAG}" -m "Automated Arbiter release ${TAG}"
                   git -C repo push origin "refs/tags/${TAG}"
-                  echo "[clerk] Tagged automated release ${TAG}"
+                  echo "[arbiter] Tagged automated release ${TAG}"
                 fi
               fi
             fi

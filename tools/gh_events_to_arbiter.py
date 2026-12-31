@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Trusted GitHub-to-Clerk bridge and scope evaluator (pure Python 3 stdlib).
+"""Trusted GitHub-to-Arbiter bridge and scope evaluator (pure Python 3 stdlib).
 
 Always invoked from trusted `main` (never from untrusted PR code) by
-`.github/workflows/clerk.yml` and `.github/workflows/scope.yml`.
+`.github/workflows/arbiter.yml` and `.github/workflows/scope.yml`.
 
 Subcommands:
-  convert-comments       Convert raw GitHub REST /issues/comments into canonical Clerk Event JSON.
+  convert-comments       Convert raw GitHub REST /issues/comments into canonical Arbiter Event JSON.
   sync-github-events     Convert comments, open/recent PRs, open issues, and >=90d unregistered users
-                         into canonical Clerk Event JSON (auto-register, issue_opened, pr_opened,
+                         into canonical Arbiter Event JSON (auto-register, issue_opened, pr_opened,
                          pr_synchronize, pr_merged, pr_closed, issue_comment).
   check-scope            Enforce `tools/paths.json`, PR header parsing, claim/role
                          authorization, and `issue_body_hash` against trusted state.
   prepare-checks         Normalize GitHub /commits/{sha}/check-runs into fail-closed
-                         `clerk can-merge --checks` payload requiring all 5 checks.
+                         `arbiter can-merge --checks` payload requiring all 5 checks.
   evaluate-sealed-checks Enforce Stage-0, 0-skip, fresh-case, and Shape vs Build PR rules
                          against `run_sealed_cases.py` JSON + trusted `main` baseline.
   extract-fresh-cases    Extract fresh case JSON payloads for a PR from `state.json`
@@ -108,7 +108,7 @@ SYSTEM_SCOPED_COMMANDS = frozenset({
     "release_tag",
 })
 
-ALL_CLERK_COMMANDS = PR_SCOPED_COMMANDS | ISSUE_SCOPED_COMMANDS | SYSTEM_SCOPED_COMMANDS
+ALL_ARBITER_COMMANDS = PR_SCOPED_COMMANDS | ISSUE_SCOPED_COMMANDS | SYSTEM_SCOPED_COMMANDS
 
 
 def deterministic_synth_id(base: int, key: str) -> int:
@@ -168,7 +168,7 @@ def extract_agent_model_headers(body: str) -> tuple[str, str]:
 
 
 def normalize_comment_body(body: str) -> str:
-    """Normalize hyphenated `Fresh-Case:` / `Fresh-Case-Path:` to Clerk parser keys."""
+    """Normalize hyphenated `Fresh-Case:` / `Fresh-Case-Path:` to Arbiter parser keys."""
     def _repl(match: re.Match[str]) -> str:
         indent, path_suffix, colon = match.group(1), match.group(2) or "", match.group(3)
         key = "fresh_case_path" if path_suffix else "fresh_case"
@@ -178,12 +178,12 @@ def normalize_comment_body(body: str) -> str:
 
 
 def parse_leading_command(body: str) -> tuple[str, str] | None:
-    """Return `(virtual_actor, command_name)` if comment starts with a Clerk command."""
+    """Return `(virtual_actor, command_name)` if comment starts with a Arbiter command."""
     trimmed = (body or "").strip()
     if not trimmed:
         return None
     first = trimmed.replace("\r\n", "\n").splitlines()[0].strip()
-    if first.startswith("[ledger]") or first.startswith("[clerk]"):
+    if first.startswith("[ledger]") or first.startswith("[arbiter]") or first.startswith("[clerk]"):
         return None
     virtual_actor = ""
     if m_v := _VIRTUAL_PREFIX_RE.match(first):
@@ -193,13 +193,13 @@ def parse_leading_command(body: str) -> tuple[str, str] | None:
     if not m_cmd:
         return None
     cmd = m_cmd.group(1).strip().lower()
-    if cmd not in ALL_CLERK_COMMANDS:
+    if cmd not in ALL_ARBITER_COMMANDS:
         return None
     return virtual_actor, cmd
 
 
 def hash_issue_body(body: str) -> str:
-    """Canonical SHA-256 hash matching `clerk/ledger` NormalizeIssueBody."""
+    """Canonical SHA-256 hash matching `arbiter/ledger` NormalizeIssueBody."""
     s = (body or "").replace("\r\n", "\n").replace("\r", "\n")
     lines = [ln.rstrip(" \t") for ln in s.split("\n")]
     normalized = "\n".join(lines).strip()
@@ -212,7 +212,7 @@ def extract_issue_number_from_url(issue_url: str) -> int:
 
 
 def default_relay_bot_id() -> int:
-    raw = (os.environ.get("CLERK_RELAY_BOT_ID") or "").strip()
+    raw = (os.environ.get("ARBITER_RELAY_BOT_ID") or os.environ.get("CLERK_RELAY_BOT_ID") or "").strip()
     if raw:
         try:
             return max(0, int(raw))
@@ -266,7 +266,7 @@ def convert_github_comments(
     repo_id: int = 0,
     relay_bot_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Convert raw GitHub REST /issues/comments objects to canonical Clerk Event dicts."""
+    """Convert raw GitHub REST /issues/comments objects to canonical Arbiter Event dicts."""
     pr_set = set(pr_numbers or ())
     eff_relay_id = default_relay_bot_id() if relay_bot_id is None else int(relay_bot_id)
     events: list[dict[str, Any]] = []
@@ -682,7 +682,7 @@ def convert_github_pulls(
     repo_id: int = 0,
     relay_bot_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Emit deterministic pr_opened, pr_synchronize, pr_merged, and pr_closed Clerk events."""
+    """Emit deterministic pr_opened, pr_synchronize, pr_merged, and pr_closed Arbiter events."""
     existing_prs = (state or {}).get("pull_requests") or {}
     existing_issues = (state or {}).get("issues") or {}
     files_map = pr_files_by_number or {}
@@ -750,7 +750,7 @@ def convert_github_pulls(
             if repo_id > 0:
                 ev_open["github_repo_id"] = repo_id
             if pr_kind == "revert" and (login.endswith("[bot]") or str(user.get("type") or "") == "Bot"):
-                ev_open["is_clerk"] = True
+                ev_open["is_arbiter"] = True
             if pr_kind in ("shape", "build", "bug_fix") and parsed.number:
                 ev_open["issue_number"] = parsed.number
             elif pr_kind == "revert" and parsed.number:
@@ -791,7 +791,7 @@ def convert_github_pulls(
                             "comment_id": SYNTH_PR_MERGED_BASE + gh_pr_id,
                             "created_at": merged_at,
                             "type": "pr_merged",
-                            "is_clerk": True,
+                            "is_arbiter": True,
                             "pr_number": num,
                             "head_sha": head_sha,
                             "base_sha": base_sha,
@@ -803,7 +803,7 @@ def convert_github_pulls(
                         "comment_id": SYNTH_PR_CLOSED_BASE + gh_pr_id,
                         "created_at": closed_at,
                         "type": "pr_closed",
-                        "is_clerk": True,
+                        "is_arbiter": True,
                         "pr_number": num,
                     })
 
@@ -822,7 +822,7 @@ def build_assign_reviewers_event(
         "comment_id": deterministic_synth_id(SYNTH_DRAW_BASE, f"{gh_pr_id}:{head_sha}:draw"),
         "created_at": created_at,
         "type": "assign_reviewers",
-        "is_clerk": True,
+        "is_arbiter": True,
         "pr_number": pr_number,
         "reviewer_owner_ids": [int(x) for x in reviewer_owner_ids if int(x) > 0],
     }
@@ -840,7 +840,7 @@ def build_checks_reported_event(
         "comment_id": deterministic_synth_id(SYNTH_CHECKS_BASE, f"{gh_pr_id}:{head_sha}:{int(bool(checks_green))}"),
         "created_at": created_at,
         "type": "checks_reported",
-        "is_clerk": True,
+        "is_arbiter": True,
         "pr_number": pr_number,
         "head_sha": head_sha,
         "checks_green": bool(checks_green),
@@ -862,7 +862,7 @@ def build_pr_merged_event(
         "comment_id": SYNTH_PR_MERGED_BASE + int(gh_pr_id or pr_number),
         "created_at": created_at,
         "type": "pr_merged",
-        "is_clerk": True,
+        "is_arbiter": True,
         "pr_number": pr_number,
         "head_sha": head_sha,
         "base_sha": base_sha,
@@ -929,7 +929,7 @@ def sync_github_events(
     now_utc: dt.datetime | None = None,
     relay_bot_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Build full canonical Clerk Event batch from GitHub REST snapshots."""
+    """Build full canonical Arbiter Event batch from GitHub REST snapshots."""
     pr_numbers = {int(p["number"]) for p in raw_pulls if isinstance(p, dict) and p.get("number")}
     eff_relay_id = default_relay_bot_id() if relay_bot_id is None else int(relay_bot_id)
     earliest = _collect_ledger_earliest_by_actor(ledger_lines or [])
@@ -1261,7 +1261,7 @@ def cmd_resolve_reverted_pr(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="GitHub-to-Clerk event bridge and scope checker.")
+    parser = argparse.ArgumentParser(description="GitHub-to-Arbiter event bridge and scope checker.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_conv = sub.add_parser("convert-comments")

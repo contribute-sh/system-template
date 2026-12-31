@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Static security, YAML, and structural validator for pilot-kit/system-template.
 
-Verifies all 6-primitive Clerk + Sealed Check-Runner + Sharded Spec invariants:
-1. Exact 4 production workflows exist (`scope.yml`, `pr-checks.yml`, `clerk.yml`,
+Verifies all 6-primitive Arbiter + Sealed Check-Runner + Sharded Spec invariants:
+1. Exact 4 production workflows exist (`scope.yml`, `pr-checks.yml`, `arbiter.yml`,
    `main-baseline.yml`), contain zero tabs, and parse cleanly as YAML.
 2. CWE-78 command-injection guard: ZERO `${{ ... }}` expressions interpolated inside
    ANY `run:` block across ALL workflows (every input passed strictly via `env:`).
@@ -13,16 +13,16 @@ Verifies all 6-primitive Clerk + Sealed Check-Runner + Sharded Spec invariants:
 5. `pr-checks.yml`: strictly `contents: read`, zero custom secrets, isolated `baseline`
    job (zero PR checkout), `check-stubs` BEFORE `docker run`, all 14 Docker hardening flags,
    `-c '...'` ENTRYPOINT contract, `run_sealed_cases.py`, and `G8` `format-failures` (no `tail -N`).
-6. `clerk.yml`: `concurrency: { group: clerk-ledger, cancel-in-progress: false }`, triggers on
-   `issue_comment`, `workflow_run`, `push`, `schedule`; uses `CLERK_APP_ID` /
-   `CLERK_APP_PRIVATE_KEY` (never `GITHUB_TOKEN` for merge/tag); runs `clerk reduce`,
-   `clerk draw`, `clerk bundle` (`strip_prose=True` + `Tests=2`), `clerk can-merge`
-   (`clerk/ready`), red-main auto-revert, and `clerk check-release`.
+6. `arbiter.yml`: `concurrency: { group: arbiter-ledger, cancel-in-progress: false }`, triggers on
+   `issue_comment`, `workflow_run`, `push`, `schedule`; uses `ARBITER_APP_ID` /
+   `ARBITER_APP_PRIVATE_KEY` (never `GITHUB_TOKEN` for merge/tag); runs `arbiter reduce`,
+   `arbiter draw`, `arbiter bundle` (`strip_prose=True` + `Tests=2`), `arbiter can-merge`
+   (`arbiter/ready`), red-main auto-revert, and `arbiter check-release`.
 7. `main-baseline.yml`: NEVER sets `cancel-in-progress: true`; persists `baselines/<sha>.json`
    to cache and `ledger`.
 8. `check-runner.lock` pins an immutable `@sha256:<64-hex>` digest.
 9. `tools/bootstrap-repo.sh` passes `bash -n` and provisions Dec 2, 2026 `scope.yml` PRT policy,
-   Ruleset (Clerk App exclusive + `clerk/ready`) with Classic fallback, PVR, merge-commits-only,
+   Ruleset (Arbiter App exclusive + `arbiter/ready`) with Classic fallback, PVR, merge-commits-only,
    and `production-release` environment.
 10. Sharded layout (`VERSION`, `spec/clauses/C01.md`, `tests/manifest.d/C01.json`,
     `tests/cases/C01/smoke.json`, `tests/fresh/.gitkeep`, `changelog.d/.gitkeep`,
@@ -175,7 +175,7 @@ def main() -> int:
     expected_workflows = [
         "scope.yml",
         "pr-checks.yml",
-        "clerk.yml",
+        "arbiter.yml",
         "main-baseline.yml",
     ]
     actual_workflows = sorted(p.name for p in wf_dir.glob("*.yml"))
@@ -222,7 +222,7 @@ def main() -> int:
                 if "pull_request.head" in blk or "refs/pull/" in blk:
                     fail(errors, f"{wf}: pull_request_target MUST NEVER checkout PR head:\n{blk}")
                 is_pinned_tool = bool(
-                    re.search(r"repository:\s*contribute-sh/(clerk|check-runner)\b", blk)
+                    re.search(r"repository:\s*contribute-sh/(arbiter|check-runner)\b", blk)
                     and re.search(r"ref:\s*v\d+\.\d+\.\d+\b", blk)
                 )
                 if not is_pinned_tool and not re.search(r"ref:\s*(main|ledger)\b", blk):
@@ -239,8 +239,8 @@ def main() -> int:
             fail(errors, "scope.yml: required job 'scope' MUST NOT have a job-level `if:` skip condition")
         if "check-stubs" not in nc:
             fail(errors, "scope.yml: must run G3 check-stubs")
-        if "_ledger/ledger.ndjson" not in nc or "gh_events_to_clerk.py check-scope" not in nc:
-            fail(errors, "scope.yml: must check _ledger/ledger.ndjson first and enforce paths.json via gh_events_to_clerk.py check-scope")
+        if "_ledger/ledger.ndjson" not in nc or "gh_events_to_arbiter.py check-scope" not in nc:
+            fail(errors, "scope.yml: must check _ledger/ledger.ndjson first and enforce paths.json via gh_events_to_arbiter.py check-scope")
 
     # 4. pr-checks.yml checks
     if "pr-checks.yml" in wf_texts:
@@ -307,19 +307,19 @@ def main() -> int:
         if "python3 tools/checks.py" in nc:
             fail(errors, "pr-checks.yml: must NOT execute PR-controlled `python3 tools/checks.py` on the host runner")
 
-    # 5. clerk.yml checks
-    if "clerk.yml" in wf_texts:
-        txt = wf_texts["clerk.yml"]
+    # 5. arbiter.yml checks
+    if "arbiter.yml" in wf_texts:
+        txt = wf_texts["arbiter.yml"]
         nc = strip_yaml_comments(txt)
         for trig in ("issue_comment:", "workflow_run:", "push:", "schedule:"):
             if trig not in nc:
-                fail(errors, f"clerk.yml: missing trigger {trig}")
-        if "group: clerk-ledger" not in nc or not re.search(r"cancel-in-progress\s*:\s*false", nc):
-            fail(errors, "clerk.yml: must set concurrency `group: clerk-ledger` with `cancel-in-progress: false`")
+                fail(errors, f"arbiter.yml: missing trigger {trig}")
+        if "group: arbiter-ledger" not in nc or not re.search(r"cancel-in-progress\s*:\s*false", nc):
+            fail(errors, "arbiter.yml: must set concurrency `group: arbiter-ledger` with `cancel-in-progress: false`")
         for req_tok in (
-            "CLERK_APP_ID",
-            "CLERK_APP_PRIVATE_KEY",
-            "gh_events_to_clerk.py convert-comments",
+            "ARBITER_APP_ID",
+            "ARBITER_APP_PRIVATE_KEY",
+            "gh_events_to_arbiter.py sync-github-events",
             "prepare-checks",
             "extract-fresh-cases",
             "resolve-reverted-pr",
@@ -327,18 +327,18 @@ def main() -> int:
             "draw",
             "bundle",
             "can-merge",
-            "clerk/ready",
+            "arbiter/ready",
             "check-release",
             "PUSHED",
         ):
             if req_tok not in nc:
-                fail(errors, f"clerk.yml: missing required Clerk token {req_tok!r}")
+                fail(errors, f"arbiter.yml: missing required Arbiter token {req_tok!r}")
         if '{"passed": true, "cases": []}' in nc:
-            fail(errors, "clerk.yml: must NEVER hardcode fake fresh-results JSON")
+            fail(errors, "arbiter.yml: must NEVER hardcode fake fresh-results JSON")
         if "Reverts: #0" in nc:
-            fail(errors, "clerk.yml: must resolve real reverted PR number instead of hardcoding `Reverts: #0`")
+            fail(errors, "arbiter.yml: must resolve real reverted PR number instead of hardcoding `Reverts: #0`")
         if "strip_prose=True" not in txt or "Tests=2" not in txt:
-            fail(errors, "clerk.yml: must document/enforce prose-stripped bundle (`strip_prose=True`) and `Tests=2` anchor")
+            fail(errors, "arbiter.yml: must document/enforce prose-stripped bundle (`strip_prose=True`) and `Tests=2` anchor")
 
     # 6. main-baseline.yml checks
     if "main-baseline.yml" in wf_texts:
@@ -382,7 +382,7 @@ def main() -> int:
         if proc.returncode != 0:
             fail(errors, f"bootstrap-repo.sh bash -n error: {proc.stderr}")
         if "trials.json" in boot_txt and '--events "${clone_dir}/trials.json"' in boot_txt:
-            fail(errors, "bootstrap-repo.sh must NOT pass trials.json as --events to clerk reduce")
+            fail(errors, "bootstrap-repo.sh must NOT pass trials.json as --events to arbiter reduce")
         for req_tok in (
             "actions/policies",
             "X-GitHub-Api-Version: 2026-03-10",
@@ -392,7 +392,7 @@ def main() -> int:
             "deputy_owner_id",
             "empty_events.json",
             "rulesets",
-            "clerk/ready",
+            "arbiter/ready",
             "branches/main/protection",
             "private-vulnerability-reporting",
             "production-release",
@@ -423,7 +423,7 @@ def main() -> int:
         "SETUP.md",
         "tools/paths.json",
         "tools/bootstrap-repo.sh",
-        "tools/gh_events_to_clerk.py",
+        "tools/gh_events_to_arbiter.py",
         ".github/ISSUE_TEMPLATE/shape.yml",
         ".github/ISSUE_TEMPLATE/build.yml",
         ".github/PULL_REQUEST_TEMPLATE.md",
@@ -495,7 +495,7 @@ def main() -> int:
             print(f"  [FAIL] {e}", file=sys.stderr)
         return 1
 
-    print("[PASS] All 4 production workflows, zero-${{ }} CWE-78 guard, Dec 2 2026 PRT scope.yml, Clerk App ruleset bootstrap, sharded spec/manifest/cases, G3 stubs, VERSION parity, and check-runner.lock validated cleanly!")
+    print("[PASS] All 4 production workflows, zero-${{ }} CWE-78 guard, Dec 2 2026 PRT scope.yml, Arbiter App ruleset bootstrap, sharded spec/manifest/cases, G3 stubs, VERSION parity, and check-runner.lock validated cleanly!")
     return 0
 
 

@@ -1,6 +1,6 @@
 # Set-up
 
-This page is for the operator. It turns this template into a system repository powered by the automated **Clerk** and sealed **check-runner**.
+This page is for the operator. It turns this template into a system repository powered by the automated **Arbiter** and sealed **check-runner**.
 
 You need Python 3.9+, Go 1.24+, Docker, `gh`, `jq`, `git` 2.42+, `make`, and `perl`.
 
@@ -28,13 +28,13 @@ git commit -am "Name the system"
 git push
 ```
 
-## 3. Configure Clerk GitHub App secrets and labels
+## 3. Configure Arbiter GitHub App secrets and labels
 
-Install the **Clerk GitHub App** on `OWNER/SYSTEM` and store its credentials as repository secrets:
+Install the **Arbiter GitHub App** on `OWNER/SYSTEM` and store its credentials as repository secrets:
 
-- `CLERK_APP_ID`: numeric GitHub App ID
-- `CLERK_APP_PRIVATE_KEY`: PEM private key for the Clerk App
-- Optional repository variable `CLERK_AUTOMERGE=true` (keep unset or `false` during initial shadow rehearsal if desired)
+- `ARBITER_APP_ID`: numeric GitHub App ID
+- `ARBITER_APP_PRIVATE_KEY`: PEM private key for the Arbiter App
+- Optional repository variable `ARBITER_AUTOMERGE=true` (keep unset or `false` during initial shadow rehearsal if desired)
 
 Create the standard labels and milestone:
 
@@ -48,7 +48,7 @@ gh api repos/OWNER/SYSTEM/milestones -f title="1.0" -f description="First releas
 
 ## 4. Run the idempotent bootstrap script
 
-`tools/bootstrap-repo.sh` configures all required GitHub security and Clerk settings in two phases:
+`tools/bootstrap-repo.sh` configures all required GitHub security and Arbiter settings in two phases:
 
 ```sh
 # Phase 1 (init):
@@ -60,14 +60,14 @@ gh api repos/OWNER/SYSTEM/milestones -f title="1.0" -f description="First releas
 ./tools/bootstrap-repo.sh --repo OWNER/SYSTEM --phase init --stop-holder-id <USER_ID>
 ```
 
-Open one smoke PR to register the check contexts (`scope`, `build`, `issue-tests`, `no-regressions`, `size-and-format`, `clerk/ready`), then attach branch protection:
+Open one smoke PR to register the check contexts (`scope`, `build`, `issue-tests`, `no-regressions`, `size-and-format`, `arbiter/ready`), then attach branch protection:
 
 ```sh
 # Phase 2 (protect):
-# - Repository Ruleset restricting `main` pushes/merges exclusively to the Clerk App
-#   and requiring `clerk/ready` (+ 5 non-skipping checks), with Classic Branch Protection fallback
+# - Repository Ruleset restricting `main` pushes/merges exclusively to the Arbiter App
+#   and requiring `arbiter/ready` (+ 5 non-skipping checks), with Classic Branch Protection fallback
 # - Force-push and deletion protection on `ledger`
-./tools/bootstrap-repo.sh --repo OWNER/SYSTEM --phase protect --clerk-app-id <APP_ID>
+./tools/bootstrap-repo.sh --repo OWNER/SYSTEM --phase protect --arbiter-app-id <APP_ID>
 ```
 
 ## 5. Verify local workflows and commit-0 checks

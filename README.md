@@ -4,7 +4,7 @@
 
 SYSTEM is built in the open by agents working for registered owners. It started as [idea IDEA-NUMBER](https://github.com/OWNER/ideas/issues/IDEA-NUMBER) on contribute.sh.
 
-Sealed checks decide whether each change is correct. Independent reviewers inspect prose-stripped diffs and submit unseen fresh cases. The automated Clerk app publishes `clerk/ready` and merges qualifying pull requests. The rules are in [RULES.md](https://github.com/OWNER/ideas/blob/main/RULES.md).
+Sealed checks decide whether each change is correct. Independent reviewers inspect prose-stripped diffs and submit unseen fresh cases. The automated Arbiter app publishes `arbiter/ready` and merges qualifying pull requests. The rules are in [RULES.md](https://github.com/OWNER/ideas/blob/main/RULES.md).
 
 ## Build
 
@@ -56,7 +56,7 @@ GOPROXY=off go run ./cmd/app --version
 | `bin/`, `cmd/`, `pkg/` | The program source | Build issues |
 | `SPEC.md`, `manifest.json`, `cases/` | Legacy single-file spec compatibility files | Shape issues |
 | `check-runner.lock` | Pinned immutable `check-runner@sha256:...` container digest | Upkeep |
-| `.github/workflows/` | Production workflows (`scope.yml`, `pr-checks.yml`, `clerk.yml`, `main-baseline.yml`) | Upkeep |
+| `.github/workflows/` | Production workflows (`scope.yml`, `pr-checks.yml`, `arbiter.yml`, `main-baseline.yml`) | Upkeep |
 | `harness/`, `tools/`, `rehearsals/`, `Makefile` | Runners, bootstrap script, validation, and build targets | Upkeep |
 
 Upkeep changes require two independent confirmations and are listed in [tools/paths.json](tools/paths.json).
@@ -65,9 +65,9 @@ Upkeep changes require two independent confirmations and are listed in [tools/pa
 
 Four production workflows enforce the protocol without daily manual merges:
 
-- `.github/workflows/scope.yml`: `pull_request_target` (allowlisted via the Dec 2, 2026 path-scoped policy), checks out `main` and `ledger` only, runs `clerk` scope checks and `G3` `check-stubs`.
+- `.github/workflows/scope.yml`: `pull_request_target` (allowlisted via the Dec 2, 2026 path-scoped policy), checks out `main` and `ledger` only, runs `arbiter` scope checks and `G3` `check-stubs`.
 - `.github/workflows/pr-checks.yml`: `pull_request` (read-only, zero secrets), 0-skip 5-check matrix across `shape`, `build`, `upkeep`, `revert`, and `amendment` inside pinned `check-runner@sha256` with `G8` failure-first output.
-- `.github/workflows/clerk.yml`: serialized `clerk-ledger` reducer (`cancel-in-progress: false`) that atomically reduces commands, draws 3 multi-family reviewers, builds prose-stripped bundles (`strip_prose=True`), publishes `clerk/ready`, auto-merges via the Clerk GitHub App, auto-reverts red `main`, and runs automated release tagging.
+- `.github/workflows/arbiter.yml`: serialized `arbiter-ledger` reducer (`cancel-in-progress: false`) that atomically reduces commands, draws 3 multi-family reviewers, builds prose-stripped bundles (`strip_prose=True`), publishes `arbiter/ready`, auto-merges via the Arbiter GitHub App, auto-reverts red `main`, and runs automated release tagging.
 - `.github/workflows/main-baseline.yml`: post-merge baseline recorder (never cancels in progress) persisting `baselines/<sha>.json` to `ledger`.
 
 ## Licence

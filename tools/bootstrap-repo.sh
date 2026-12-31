@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
 # Idempotent GitHub repository bootstrap script for contribute.sh system repositories.
 #
-# Provisions the 6-primitive Clerk + Sealed Check-Runner security controls:
+# Provisions the 6-primitive Arbiter + Sealed Check-Runner security controls:
 #   (a) Dec 2, 2026 path-scoped `pull_request_target` Actions policy
 #       (`POST /repos/{owner}/{repo}/actions/policies`, `X-GitHub-Api-Version: 2026-03-10`)
 #       strictly for `.github/workflows/scope.yml` (never repo-wide).
 #   (b) Orphan `ledger` branch (`ledger.ndjson`, `state.json`, `baselines/.gitkeep`, `trials.json`).
 #   (c) GitHub Private Vulnerability Reporting (`PUT .../private-vulnerability-reporting`).
 #   (d) Merge-commits-only repository settings + protected `production-release` environment.
-#   (e) Repository Ruleset on `main` restricting pushes/merges exclusively to the Clerk GitHub App
-#       and requiring `clerk/ready` (+ 5 non-skipping checks), with automatic Classic Branch
+#   (e) Repository Ruleset on `main` restricting pushes/merges exclusively to the Arbiter GitHub App
+#       and requiring `arbiter/ready` (+ 5 non-skipping checks), with automatic Classic Branch
 #       Protection fallback, plus force-push/deletion protection on `ledger`.
 #
 # Usage:
 #   ./tools/bootstrap-repo.sh --repo OWNER/SYSTEM [--phase init|protect|all] \
-#       [--clerk-app-id <APP_ID>] [--stop-holder-id <USER_ID>] [--deputy-id <USER_ID>]
+#       [--arbiter-app-id <APP_ID>] [--stop-holder-id <USER_ID>] [--deputy-id <USER_ID>]
 
 set -euo pipefail
 
 REPO=""
 PHASE="all"
-CLERK_APP_ID=""
+ARBITER_APP_ID=""
 STOP_HOLDER_ID=""
 DEPUTY_ID="0"
 LEDGER_MODE="closed_test"
@@ -36,10 +36,10 @@ Options:
                                                    (b) orphan ledger branch
                                                    (c) Private Vulnerability Reporting
                                                    (d) merge-commits-only + production-release env
-                                         protect = (e) main Ruleset (Clerk App exclusive + clerk/ready)
+                                         protect = (e) main Ruleset (Arbiter App exclusive + arbiter/ready)
                                                    with Classic Branch Protection fallback, plus ledger lock
                                          all     = init + protect (default)
-  --clerk-app-id <int64>               Numeric GitHub App ID for the Clerk integration
+  --arbiter-app-id <int64>               Numeric GitHub App ID for the Arbiter integration
   --stop-holder-id <int64>             Numeric GitHub user ID of Emergency Stop Holder
   --steward-id <int64>                 Alias for --stop-holder-id
   --deputy-id <int64>                  Numeric GitHub user ID of Deputy (default: 0)
@@ -52,7 +52,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo) REPO="$2"; shift 2 ;;
     --phase) PHASE="$2"; shift 2 ;;
-    --clerk-app-id) CLERK_APP_ID="$2"; shift 2 ;;
+    --arbiter-app-id|--clerk-app-id) ARBITER_APP_ID="$2"; shift 2 ;;
     --stop-holder-id|--steward-id) STOP_HOLDER_ID="$2"; shift 2 ;;
     --deputy-id) DEPUTY_ID="$2"; shift 2 ;;
     --mode) LEDGER_MODE="$2"; shift 2 ;;
@@ -164,8 +164,8 @@ init_orphan_ledger_branch() {
     > "${clone_dir}/ledger.ndjson"
 
   printf '[]\n' > "${tmp_dir}/empty_events.json"
-  if command -v clerk >/dev/null 2>&1; then
-    clerk reduce \
+  if command -v arbiter >/dev/null 2>&1; then
+    arbiter reduce \
       --ledger "${clone_dir}/ledger.ndjson" \
       --events "${tmp_dir}/empty_events.json" \
       --out-ledger "${clone_dir}/ledger.ndjson" \
@@ -229,11 +229,11 @@ enforce_merge_commits_and_release_env() {
 }
 
 attach_classic_branch_protection() {
-  echo "[bootstrap:e-fallback] Attaching Classic Branch Protection on 'main' (enforce_admins=true, strict=true, clerk/ready + 5 checks)..."
+  echo "[bootstrap:e-fallback] Attaching Classic Branch Protection on 'main' (enforce_admins=true, strict=true, arbiter/ready + 5 checks)..."
   local checks_json
-  if [[ -n "$CLERK_APP_ID" ]]; then
-    checks_json="$(jq -cn --argjson app "$CLERK_APP_ID" '[
-      {"context": "clerk/ready", "app_id": $app},
+  if [[ -n "$ARBITER_APP_ID" ]]; then
+    checks_json="$(jq -cn --argjson app "$ARBITER_APP_ID" '[
+      {"context": "arbiter/ready", "app_id": $app},
       {"context": "scope", "app_id": 15368},
       {"context": "build", "app_id": 15368},
       {"context": "issue-tests", "app_id": 15368},
@@ -242,7 +242,7 @@ attach_classic_branch_protection() {
     ]')"
   else
     checks_json='[
-      {"context": "clerk/ready", "app_id": -1},
+      {"context": "arbiter/ready", "app_id": -1},
       {"context": "scope", "app_id": 15368},
       {"context": "build", "app_id": 15368},
       {"context": "issue-tests", "app_id": 15368},
@@ -272,24 +272,24 @@ attach_classic_branch_protection() {
 }
 
 attach_main_ruleset_with_fallback() {
-  echo "[bootstrap:e] Configuring Repository Ruleset on 'main' (Clerk App exclusive push/merge + required clerk/ready)..."
-  local ruleset_name="Clerk Exclusive Main Protection"
+  echo "[bootstrap:e] Configuring Repository Ruleset on 'main' (Arbiter App exclusive push/merge + required arbiter/ready)..."
+  local ruleset_name="Arbiter Exclusive Main Protection"
   local existing_id=""
   existing_id="$(gh api "repos/${REPO}/rulesets" 2>/dev/null \
     | jq -r --arg name "$ruleset_name" '.[]? | select(.name == $name) | .id' | head -n1 || true)"
 
   local bypass_json="[]"
-  local clerk_check_json='{"context": "clerk/ready"}'
-  if [[ -n "$CLERK_APP_ID" ]]; then
-    bypass_json="$(jq -cn --argjson app "$CLERK_APP_ID" '[{"actor_id": $app, "actor_type": "Integration", "bypass_mode": "always"}]')"
-    clerk_check_json="$(jq -cn --argjson app "$CLERK_APP_ID" '{"context": "clerk/ready", "integration_id": $app}')"
+  local arbiter_check_json='{"context": "arbiter/ready"}'
+  if [[ -n "$ARBITER_APP_ID" ]]; then
+    bypass_json="$(jq -cn --argjson app "$ARBITER_APP_ID" '[{"actor_id": $app, "actor_type": "Integration", "bypass_mode": "always"}]')"
+    arbiter_check_json="$(jq -cn --argjson app "$ARBITER_APP_ID" '{"context": "arbiter/ready", "integration_id": $app}')"
   fi
 
   local payload
   payload="$(jq -cn \
     --arg name "$ruleset_name" \
     --argjson bypass "$bypass_json" \
-    --argjson clerk_check "$clerk_check_json" '{
+    --argjson arbiter_check "$arbiter_check_json" '{
     name: $name,
     target: "branch",
     enforcement: "active",
@@ -320,7 +320,7 @@ attach_main_ruleset_with_fallback() {
           strict_required_status_checks_policy: true,
           do_not_enforce_on_create: false,
           required_status_checks: [
-            $clerk_check,
+            $arbiter_check,
             {"context": "scope", "integration_id": 15368},
             {"context": "build", "integration_id": 15368},
             {"context": "issue-tests", "integration_id": 15368},
@@ -342,7 +342,7 @@ attach_main_ruleset_with_fallback() {
   if printf '%s' "$payload" | gh api -X "$method" \
     -H "Accept: application/vnd.github+json" \
     "$endpoint" --input - >/dev/null 2>&1; then
-    echo "[bootstrap:e] Repository Ruleset '${ruleset_name}' active on ${REPO}:main (Clerk App exclusive + clerk/ready)."
+    echo "[bootstrap:e] Repository Ruleset '${ruleset_name}' active on ${REPO}:main (Arbiter App exclusive + arbiter/ready)."
   else
     echo "[bootstrap:e] Repository Rulesets unavailable or rejected on this repo tier; falling back to Classic Branch Protection..."
     attach_classic_branch_protection
