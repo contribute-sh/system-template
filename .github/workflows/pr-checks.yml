@@ -104,6 +104,9 @@ jobs:
           printf '%s\n' "${IMAGE_REF}" > /tmp/trusted_baseline/check-runner.ref
           cp base_repo/check-runner.lock /tmp/trusted_baseline/check-runner.lock
           cp base_repo/tools/paths.json /tmp/trusted_baseline/paths.json
+          mkdir -p /tmp/trusted_baseline/tools
+          cp base_repo/tools/common.py /tmp/trusted_baseline/tools/common.py
+          cp base_repo/tools/gh_events_to_clerk.py /tmp/trusted_baseline/tools/gh_events_to_clerk.py
           if [ -d base_repo/tests/manifest.d ]; then
             cp -r base_repo/tests/manifest.d /tmp/trusted_baseline/main-manifest.d
           fi
@@ -245,6 +248,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: repo
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Checkout pinned contribute-sh/clerk@v1.0.0
@@ -286,6 +290,8 @@ jobs:
 
       - name: Stage-0 G3 check-stubs, sealed black-box cases, and G8 failure-first summary
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
           CLERK_BIN: ${{ vars.CLERK_BIN || '_clerk/bin/clerk' }}
           RUN_SEALED_CASES: ${{ vars.RUN_SEALED_CASES_SCRIPT || '_check-runner/scripts/run_sealed_cases.py' }}
           SEALED_GO_PKG: ${{ vars.SEALED_GO_PKG || '' }}
@@ -303,7 +309,12 @@ jobs:
             GO_PKG_ARGS=(--go-pkg "${SEALED_GO_PKG}")
           fi
 
+          printf '%s\n' "${PR_BODY}" > /tmp/pr_body.txt
+          git -C repo diff --name-only "${BASE_SHA}...HEAD" > /tmp/pr_changed_files.txt || true
+
           # 1. Host-driven sealed black-box cases (container NEVER mounts tests/cases or tests/fresh!)
+          #    Run with --record-baseline so all cases execute with 0 skips, then enforce strict Shape vs Build
+          #    PR rules via the trusted main-pinned gh_events_to_clerk.py (NEVER PR tools/).
           if [ -f "${RUN_SEALED_CASES}" ]; then
             FRESH_ARGS=()
             if [ -d "${PWD}/repo/tests/fresh" ]; then
@@ -314,7 +325,20 @@ jobs:
               --workspace "${PWD}/repo" \
               "${FRESH_ARGS[@]}" \
               "${GO_PKG_ARGS[@]}" \
+              --record-baseline \
               --out /tmp/pr-sealed.json
+
+            STATE_ARGS=()
+            if [ -f /tmp/trusted_baseline/state.json ]; then
+              STATE_ARGS=(--state /tmp/trusted_baseline/state.json)
+            fi
+            python3 /tmp/trusted_baseline/tools/gh_events_to_clerk.py evaluate-sealed-checks \
+              --sealed-report /tmp/pr-sealed.json \
+              --baseline /tmp/trusted_baseline/baseline.json \
+              --pr-body-file /tmp/pr_body.txt \
+              "${STATE_ARGS[@]}" \
+              --paths /tmp/trusted_baseline/paths.json \
+              --changed-files-file /tmp/pr_changed_files.txt
           else
             docker run --rm --init \
               --network=none --read-only --cap-drop=ALL \

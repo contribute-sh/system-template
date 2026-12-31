@@ -5,20 +5,25 @@ Always invoked from trusted `main` (never from untrusted PR code) by
 `.github/workflows/clerk.yml` and `.github/workflows/scope.yml`.
 
 Subcommands:
-  convert-comments     Convert raw GitHub REST /issues/comments (and optional
-                       issues/pulls lists) into canonical `clerk reduce` Event JSON.
-  check-scope          Enforce `tools/paths.json`, PR header parsing, claim/role
-                       authorization, and `issue_body_hash` against trusted state.
-  prepare-checks       Normalize GitHub /commits/{sha}/check-runs into fail-closed
-                       `clerk can-merge --checks` payload requiring all 5 checks.
-  extract-fresh-cases  Extract fresh case JSON payloads for a PR from `state.json`
-                       into a host directory for `run_sealed_cases.py`.
-  resolve-reverted-pr  Resolve the merged PR number for a commit SHA from GitHub
-                       /commits/{sha}/pulls JSON and/or commit message.
+  convert-comments       Convert raw GitHub REST /issues/comments into canonical Clerk Event JSON.
+  sync-github-events     Convert comments, open/recent PRs, open issues, and >=90d unregistered users
+                         into canonical Clerk Event JSON (auto-register, issue_opened, pr_opened,
+                         pr_synchronize, pr_merged, pr_closed, issue_comment).
+  check-scope            Enforce `tools/paths.json`, PR header parsing, claim/role
+                         authorization, and `issue_body_hash` against trusted state.
+  prepare-checks         Normalize GitHub /commits/{sha}/check-runs into fail-closed
+                         `clerk can-merge --checks` payload requiring all 5 checks.
+  evaluate-sealed-checks Enforce Stage-0, 0-skip, fresh-case, and Shape vs Build PR rules
+                         against `run_sealed_cases.py` JSON + trusted `main` baseline.
+  extract-fresh-cases    Extract fresh case JSON payloads for a PR from `state.json`
+                         into a host directory for `run_sealed_cases.py`.
+  resolve-reverted-pr    Resolve the merged PR number for a commit SHA from GitHub
+                         /commits/{sha}/pulls JSON and/or commit message.
 """
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import json
 import pathlib
@@ -41,11 +46,26 @@ REQUIRED_CHECKS = (
     "size-and-format",
 )
 
+# Deterministic collision-free int64 synthetic comment_id namespaces (well above GitHub IDs).
+SYNTH_REGISTER_BASE = 9_100_000_000_000
+SYNTH_PR_OPENED_BASE = 9_200_000_000_000
+SYNTH_PR_SYNC_BASE = 9_300_000_000_000
+SYNTH_DRAW_BASE = 9_400_000_000_000
+SYNTH_PR_MERGED_BASE = 9_500_000_000_000
+SYNTH_PR_CLOSED_BASE = 9_600_000_000_000
+SYNTH_CHECKS_BASE = 9_700_000_000_000
+SYNTH_ISSUE_OPEN_BASE = 9_800_000_000_000
+SYNTH_HASH_MOD = 100_000_000_000
+
+MIN_ACCOUNT_AGE_DAYS = 90
+
 _VIRTUAL_PREFIX_RE = re.compile(r"^\[([a-zA-Z0-9._-]+)\]\s+(.*)$")
 _SLASH_CMD_RE = re.compile(r"^/([a-zA-Z0-9_-]+)(?:\s+(.*))?$")
 _ISSUE_URL_NUM_RE = re.compile(r"/issues/(\d+)$")
 _PR_MERGE_MSG_RE = re.compile(r"(?:Merge pull request #(\d+)|\(#(\d+)\))")
 _HYPHEN_FRESH_RE = re.compile(r"(?im)^([ \t]*)fresh-case(-path)?([ \t]*:)")
+_AGENT_HEADER_RE = re.compile(r"(?im)^[ \t]*Agent[ \t]*:[ \t]*(.+?)[ \t]*$")
+_MODEL_HEADER_RE = re.compile(r"(?im)^[ \t]*Model[ \t]*:[ \t]*(.+?)[ \t]*$")
 
 PR_SCOPED_COMMANDS = frozenset({
     "confirm",
@@ -75,6 +95,62 @@ SYSTEM_SCOPED_COMMANDS = frozenset({
 })
 
 ALL_CLERK_COMMANDS = PR_SCOPED_COMMANDS | ISSUE_SCOPED_COMMANDS | SYSTEM_SCOPED_COMMANDS
+
+
+def deterministic_synth_id(base: int, key: str) -> int:
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return base + (int(digest[:12], 16) % SYNTH_HASH_MOD)
+
+
+def parse_iso_utc(ts: str) -> dt.datetime | None:
+    s = (ts or "").strip()
+    if not s:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def fmt_iso_utc(when: dt.datetime) -> str:
+    return when.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def infer_model_family(model: str = "", agent: str = "") -> str:
+    """Map declared PR Model/Agent strings to canonical family identifiers for G2 draws."""
+    hay = f"{model} {agent}".strip().lower()
+    if not hay:
+        return "external"
+    rules = (
+        ("anthropic", ("claude", "anthropic", "sonnet", "opus", "haiku")),
+        ("openai", ("gpt", "codex", "openai", "o1-", "o3-", "o4-")),
+        ("xai", ("grok", "xai")),
+        ("google", ("gemini", "google", "antigravity")),
+        ("muse", ("muse",)),
+        ("deepseek", ("deepseek",)),
+        ("meta", ("llama", "meta")),
+        ("mistral", ("mistral", "codestral")),
+        ("qwen", ("qwen",)),
+    )
+    for fam, needles in rules:
+        if any(n in hay for n in needles):
+            return fam
+    tok = re.sub(r"[^a-z0-9]+", "-", (model or agent).strip().lower()).strip("-")
+    if tok:
+        return tok.split("-")[0][:24] or "external"
+    return "external"
+
+
+def extract_agent_model_headers(body: str) -> tuple[str, str]:
+    clean = re.sub(r"<!--.*?-->", "", (body or "").replace("\r\n", "\n"), flags=re.S)
+    m_agent = _AGENT_HEADER_RE.search(clean)
+    m_model = _MODEL_HEADER_RE.search(clean)
+    agent = m_agent.group(1).strip() if m_agent else ""
+    model = m_model.group(1).strip() if m_model else ""
+    return agent, model
 
 
 def normalize_comment_body(body: str) -> str:
@@ -109,8 +185,10 @@ def parse_leading_command(body: str) -> tuple[str, str] | None:
 
 
 def hash_issue_body(body: str) -> str:
-    """Canonical SHA-256 hash matching `clerk/ledger` issue body normalization."""
-    normalized = (body or "").replace("\r\n", "\n").strip()
+    """Canonical SHA-256 hash matching `clerk/ledger` NormalizeIssueBody."""
+    s = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [ln.rstrip(" \t") for ln in s.split("\n")]
+    normalized = "\n".join(lines).strip()
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
@@ -380,6 +458,522 @@ def resolve_reverted_pr_number(pulls_for_commit: list[dict[str, Any]], commit_me
     return 0
 
 
+def _collect_ledger_earliest_by_actor(ledger_lines: list[str]) -> dict[int, dt.datetime]:
+    earliest: dict[int, dt.datetime] = {}
+    for raw_line in ledger_lines:
+        s = raw_line.strip()
+        if not s:
+            continue
+        try:
+            ev = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        uid = int(ev.get("actor_account_id") or ev.get("owner_id") or 0)
+        ts = parse_iso_utc(str(ev.get("created_at") or ""))
+        if uid > 0 and ts is not None:
+            prev = earliest.get(uid)
+            if prev is None or ts < prev:
+                earliest[uid] = ts
+    return earliest
+
+
+def convert_auto_registrations(
+    users: list[dict[str, Any]],
+    state: dict[str, Any] | None = None,
+    earliest_activity_by_uid: dict[int, dt.datetime] | None = None,
+    model_family_by_uid: dict[int, str] | None = None,
+    min_age_days: int = MIN_ACCOUNT_AGE_DAYS,
+    auto_calibrate: bool = True,
+    now_utc: dt.datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Auto-emit register_owner for unregistered >=90d GitHub User accounts (DCO rule-16)."""
+    owners = (state or {}).get("owners") or {}
+    m2o = (state or {}).get("machine_to_owner") or {}
+    ref_now = now_utc or dt.datetime.now(dt.timezone.utc)
+    earliest_map = earliest_activity_by_uid or {}
+    family_map = model_family_by_uid or {}
+    events: list[dict[str, Any]] = []
+    seen_uids: set[int] = set()
+
+    for user in users:
+        if not isinstance(user, dict):
+            continue
+        uid = int(user.get("id") or 0)
+        login = str(user.get("login") or "").strip()
+        if uid <= 0 or not login or uid in seen_uids:
+            continue
+        if str(uid) in owners or str(uid) in m2o:
+            continue
+        if str(user.get("type") or "User") != "User" or login.endswith("[bot]"):
+            continue
+        acct_created = parse_iso_utc(str(user.get("created_at") or ""))
+        if acct_created is None:
+            continue
+        activity_ts = earliest_map.get(uid) or ref_now
+        eval_ts = max(activity_ts, ref_now)
+        if (eval_ts - acct_created) < dt.timedelta(days=min_age_days):
+            continue
+
+        seen_uids.add(uid)
+        # Place registration 1 second before the actor's earliest activity so canonical
+        # (created_at ASC, comment_id ASC) sorting registers them strictly before /claim or pr_opened.
+        reg_ts = activity_ts - dt.timedelta(seconds=1)
+        min_reg = acct_created + dt.timedelta(days=min_age_days)
+        if reg_ts < min_reg:
+            reg_ts = min_reg
+        reg_iso = fmt_iso_utc(reg_ts)
+
+        events.append({
+            "comment_id": SYNTH_REGISTER_BASE + uid,
+            "created_at": reg_iso,
+            "type": "register_owner",
+            "actor_account_id": uid,
+            "actor_login": login,
+            "owner_id": uid,
+            "login": login,
+            "model_family": family_map.get(uid, "external"),
+            "account_created_at": fmt_iso_utc(acct_created),
+            "dco_accepted_at": reg_iso,
+            "dco_version": "rule-16",
+            "calibrated": bool(auto_calibrate),
+        })
+
+    events.sort(key=lambda e: (str(e["created_at"]), int(e["comment_id"])))
+    return events
+
+
+def convert_github_issues(
+    raw_issues: list[dict[str, Any]],
+    state: dict[str, Any] | None = None,
+    paths_cfg: common.Paths | None = None,
+    repo_id: int = 0,
+) -> list[dict[str, Any]]:
+    """Emit issue_opened events for valid Shape/Build GitHub issues not yet in ledger state."""
+    existing = (state or {}).get("issues") or {}
+    events: list[dict[str, Any]] = []
+    for raw in raw_issues:
+        if not isinstance(raw, dict) or "pull_request" in raw:
+            continue
+        num = int(raw.get("number") or 0)
+        gh_id = int(raw.get("id") or 0)
+        created_at = str(raw.get("created_at") or "").strip()
+        if num <= 0 or gh_id <= 0 or not created_at or str(num) in existing:
+            continue
+        body = str(raw.get("body") or "")
+        spec = common.parse_issue(body, paths_cfg)
+        if spec.kind not in (common.SHAPE_ISSUE, common.BUILD_ISSUE) or not spec.files:
+            continue
+        user = raw.get("user") or {}
+        uid = int(user.get("id") or 0)
+        login = str(user.get("login") or "").strip()
+        if uid <= 0:
+            continue
+        ev: dict[str, Any] = {
+            "comment_id": SYNTH_ISSUE_OPEN_BASE + gh_id,
+            "created_at": created_at,
+            "type": "issue_opened",
+            "actor_account_id": uid,
+            "actor_login": login,
+            "issue_number": num,
+            "github_issue_id": gh_id,
+            "issue_kind": spec.kind,
+            "allowed_files": list(spec.files),
+            "points": spec.points or 1,
+            "issue_body_hash": f"sha256:{hash_issue_body(body)}",
+        }
+        if repo_id > 0:
+            ev["github_repo_id"] = repo_id
+        if spec.clause:
+            ev["clauses"] = [spec.clause]
+        if spec.cases:
+            ev["required_tests"] = list(spec.cases)
+        if spec.depends:
+            ev["depends_on"] = list(spec.depends)
+        events.append(ev)
+
+    events.sort(key=lambda e: (str(e["created_at"]), int(e["comment_id"])))
+    return events
+
+
+def convert_github_pulls(
+    raw_pulls: list[dict[str, Any]],
+    state: dict[str, Any] | None = None,
+    pr_files_by_number: dict[int, list[str]] | None = None,
+    extra_issue_kinds: dict[int, str] | None = None,
+    repo_id: int = 0,
+) -> list[dict[str, Any]]:
+    """Emit deterministic pr_opened, pr_synchronize, pr_merged, and pr_closed Clerk events."""
+    existing_prs = (state or {}).get("pull_requests") or {}
+    existing_issues = (state or {}).get("issues") or {}
+    files_map = pr_files_by_number or {}
+    extra_kinds = extra_issue_kinds or {}
+    events: list[dict[str, Any]] = []
+
+    for pr in raw_pulls:
+        if not isinstance(pr, dict):
+            continue
+        num = int(pr.get("number") or 0)
+        gh_pr_id = int(pr.get("id") or num)
+        head_sha = str((pr.get("head") or {}).get("sha") or "").strip()
+        base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
+        created_at = str(pr.get("created_at") or "").strip()
+        if num <= 0 or not head_sha or not created_at:
+            continue
+
+        user = pr.get("user") or {}
+        uid = int(user.get("id") or 0)
+        login = str(user.get("login") or "").strip()
+        body = str(pr.get("body") or "")
+        parsed = common.parse_pull_text(body)
+        agent, model = extract_agent_model_headers(body)
+        family = infer_model_family(model, agent)
+        changed_files = sorted(set(files_map.get(num, [])))
+
+        if parsed.kind == common.UPKEEP_KIND:
+            pr_kind = "upkeep"
+        elif parsed.kind == common.REVERT_KIND:
+            pr_kind = "revert"
+        elif parsed.kind == common.ISSUE_KIND and parsed.number:
+            iss_rec = existing_issues.get(str(parsed.number)) or {}
+            pr_kind = str(
+                iss_rec.get("kind")
+                or iss_rec.get("issue_kind")
+                or extra_kinds.get(parsed.number)
+                or "build"
+            ).lower()
+        else:
+            pr_kind = "build"
+
+        existing = existing_prs.get(str(num))
+        gh_state = str(pr.get("state") or "open").lower()
+        merged_at = str(pr.get("merged_at") or "").strip()
+
+        if existing is None:
+            # Skip already-closed unmerged historical PRs that were never recorded in ledger state.
+            if gh_state != "open" and not merged_at:
+                continue
+            ev_open: dict[str, Any] = {
+                "comment_id": SYNTH_PR_OPENED_BASE + gh_pr_id,
+                "created_at": created_at,
+                "type": "pr_opened",
+                "actor_account_id": uid,
+                "actor_login": login,
+                "pr_number": num,
+                "github_pr_id": gh_pr_id,
+                "pr_kind": pr_kind,
+                "head_sha": head_sha,
+                "base_sha": base_sha,
+            }
+            if repo_id > 0:
+                ev_open["github_repo_id"] = repo_id
+            if pr_kind == "revert" and (login.endswith("[bot]") or str(user.get("type") or "") == "Bot"):
+                ev_open["is_clerk"] = True
+            if pr_kind in ("shape", "build", "bug_fix") and parsed.number:
+                ev_open["issue_number"] = parsed.number
+            elif pr_kind == "revert" and parsed.number:
+                ev_open["reverts_pr_number"] = parsed.number
+            if agent:
+                ev_open["declared_agent"] = agent
+            if model:
+                ev_open["declared_model"] = model
+            if family:
+                ev_open["declared_model_family"] = family
+            if changed_files:
+                ev_open["changed_files"] = changed_files
+            events.append(ev_open)
+        else:
+            ex_state = str(existing.get("state") or "").lower()
+            ex_head = str(existing.get("head_sha") or "").strip()
+            if ex_state == "open":
+                if head_sha and ex_head and head_sha != ex_head:
+                    sync_ts = str(pr.get("updated_at") or created_at).strip()
+                    ev_sync: dict[str, Any] = {
+                        "comment_id": deterministic_synth_id(SYNTH_PR_SYNC_BASE, f"{gh_pr_id}:{head_sha}"),
+                        "created_at": sync_ts,
+                        "type": "pr_synchronize",
+                        "actor_account_id": uid,
+                        "actor_login": login,
+                        "pr_number": num,
+                        "head_sha": head_sha,
+                        "base_sha": base_sha,
+                    }
+                    if changed_files:
+                        ev_sync["changed_files"] = changed_files
+                    events.append(ev_sync)
+
+                if merged_at:
+                    merge_sha = str(pr.get("merge_commit_sha") or "").strip()
+                    if merge_sha:
+                        events.append({
+                            "comment_id": SYNTH_PR_MERGED_BASE + gh_pr_id,
+                            "created_at": merged_at,
+                            "type": "pr_merged",
+                            "is_clerk": True,
+                            "pr_number": num,
+                            "head_sha": head_sha,
+                            "base_sha": base_sha,
+                            "merge_commit_sha": merge_sha,
+                        })
+                elif gh_state == "closed":
+                    closed_at = str(pr.get("closed_at") or pr.get("updated_at") or created_at).strip()
+                    events.append({
+                        "comment_id": SYNTH_PR_CLOSED_BASE + gh_pr_id,
+                        "created_at": closed_at,
+                        "type": "pr_closed",
+                        "is_clerk": True,
+                        "pr_number": num,
+                    })
+
+    events.sort(key=lambda e: (str(e["created_at"]), int(e["comment_id"])))
+    return events
+
+
+def build_assign_reviewers_event(
+    pr_number: int,
+    gh_pr_id: int,
+    head_sha: str,
+    reviewer_owner_ids: list[int],
+    created_at: str,
+) -> dict[str, Any]:
+    return {
+        "comment_id": deterministic_synth_id(SYNTH_DRAW_BASE, f"{gh_pr_id}:{head_sha}:draw"),
+        "created_at": created_at,
+        "type": "assign_reviewers",
+        "is_clerk": True,
+        "pr_number": pr_number,
+        "reviewer_owner_ids": [int(x) for x in reviewer_owner_ids if int(x) > 0],
+    }
+
+
+def build_checks_reported_event(
+    pr_number: int,
+    gh_pr_id: int,
+    head_sha: str,
+    checks_green: bool,
+    created_at: str,
+    changed_files: list[str] | None = None,
+) -> dict[str, Any]:
+    ev: dict[str, Any] = {
+        "comment_id": deterministic_synth_id(SYNTH_CHECKS_BASE, f"{gh_pr_id}:{head_sha}:{int(bool(checks_green))}"),
+        "created_at": created_at,
+        "type": "checks_reported",
+        "is_clerk": True,
+        "pr_number": pr_number,
+        "head_sha": head_sha,
+        "checks_green": bool(checks_green),
+    }
+    if changed_files:
+        ev["changed_files"] = sorted(set(changed_files))
+    return ev
+
+
+def build_pr_merged_event(
+    pr_number: int,
+    gh_pr_id: int,
+    head_sha: str,
+    base_sha: str,
+    merge_commit_sha: str,
+    created_at: str,
+) -> dict[str, Any]:
+    return {
+        "comment_id": SYNTH_PR_MERGED_BASE + int(gh_pr_id or pr_number),
+        "created_at": created_at,
+        "type": "pr_merged",
+        "is_clerk": True,
+        "pr_number": pr_number,
+        "head_sha": head_sha,
+        "base_sha": base_sha,
+        "merge_commit_sha": merge_commit_sha,
+    }
+
+
+def sync_github_events(
+    raw_comments: list[dict[str, Any]],
+    raw_pulls: list[dict[str, Any]],
+    raw_issues: list[dict[str, Any]] | None = None,
+    raw_users: list[dict[str, Any]] | None = None,
+    state: dict[str, Any] | None = None,
+    ledger_lines: list[str] | None = None,
+    pr_files_by_number: dict[int, list[str]] | None = None,
+    paths_cfg: common.Paths | None = None,
+    repo_id: int = 0,
+    min_age_days: int = MIN_ACCOUNT_AGE_DAYS,
+    auto_calibrate: bool = True,
+    now_utc: dt.datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Build full canonical Clerk Event batch from GitHub REST snapshots."""
+    pr_numbers = {int(p["number"]) for p in raw_pulls if isinstance(p, dict) and p.get("number")}
+    earliest = _collect_ledger_earliest_by_actor(ledger_lines or [])
+    family_by_uid: dict[int, str] = {}
+
+    for c in raw_comments:
+        if not isinstance(c, dict):
+            continue
+        uid = int((c.get("user") or {}).get("id") or 0)
+        ts = parse_iso_utc(str(c.get("created_at") or ""))
+        if uid > 0 and ts is not None and (uid not in earliest or ts < earliest[uid]):
+            earliest[uid] = ts
+
+    for pr in raw_pulls:
+        if not isinstance(pr, dict):
+            continue
+        uid = int((pr.get("user") or {}).get("id") or 0)
+        ts = parse_iso_utc(str(pr.get("created_at") or ""))
+        if uid > 0 and ts is not None and (uid not in earliest or ts < earliest[uid]):
+            earliest[uid] = ts
+        agent, model = extract_agent_model_headers(str(pr.get("body") or ""))
+        if uid > 0 and (agent or model):
+            family_by_uid[uid] = infer_model_family(model, agent)
+
+    for iss in raw_issues or []:
+        if not isinstance(iss, dict) or "pull_request" in iss:
+            continue
+        uid = int((iss.get("user") or {}).get("id") or 0)
+        ts = parse_iso_utc(str(iss.get("created_at") or ""))
+        if uid > 0 and ts is not None and (uid not in earliest or ts < earliest[uid]):
+            earliest[uid] = ts
+
+    reg_events = convert_auto_registrations(
+        raw_users or [],
+        state=state,
+        earliest_activity_by_uid=earliest,
+        model_family_by_uid=family_by_uid,
+        min_age_days=min_age_days,
+        auto_calibrate=auto_calibrate,
+        now_utc=now_utc,
+    )
+    issue_events = convert_github_issues(
+        raw_issues or [],
+        state=state,
+        paths_cfg=paths_cfg,
+        repo_id=repo_id,
+    )
+    extra_issue_kinds = {int(e["issue_number"]): str(e["issue_kind"]) for e in issue_events}
+    comment_events = convert_github_comments(raw_comments, pr_numbers=pr_numbers, repo_id=repo_id)
+    pr_events = convert_github_pulls(
+        raw_pulls,
+        state=state,
+        pr_files_by_number=pr_files_by_number,
+        extra_issue_kinds=extra_issue_kinds,
+        repo_id=repo_id,
+    )
+
+    all_events = reg_events + issue_events + comment_events + pr_events
+    all_events.sort(key=lambda e: (str(e["created_at"]), int(e["comment_id"])))
+    return all_events
+
+
+def evaluate_sealed_checks(
+    sealed_report: dict[str, Any],
+    baseline: dict[str, Any] | None = None,
+    pr_body: str = "",
+    state: dict[str, Any] | None = None,
+    paths_cfg: common.Paths | None = None,
+    changed_files: list[str] | None = None,
+) -> tuple[bool, str, list[str]]:
+    """Evaluate sealed black-box run report with strict Shape vs Build PR rules.
+
+    Invariants enforced on ALL PR kinds:
+      - Stage-0 + build + exec stage completed (`stage == "exec"`)
+      - Zero parse/schema/runtime errors (`summary.errors == 0`)
+      - Zero skipped cases (`summary.skipped == 0`) and `summary.total > 0`
+      - 100% of fresh cases pass (`summary.fresh_passed == summary.fresh_total`)
+      - Zero regressions on any case that passed on `main` baseline
+
+    PR-kind-specific rules:
+      - `shape`: newly added unimplemented clause cases may report `fail` pending their Build PR.
+      - `upkeep` / `revert`: zero regressions on `main` baseline + zero errors/skips.
+      - `build` / `bug_fix`: all cases matching issue `required_tests` or `clauses` must pass
+        (or 100% of all cases when the issue specifies neither).
+    """
+    reasons: list[str] = []
+    stage = str(sealed_report.get("stage") or "")
+    summary = sealed_report.get("summary") or {}
+    cases = sealed_report.get("cases") or {}
+    clauses_map = sealed_report.get("clauses") or {}
+
+    if stage != "exec":
+        reasons.append(f"sealed runner halted at stage={stage!r} (expected 'exec'): {sealed_report.get('build_error') or 'see summary'}")
+    total = int(summary.get("total") or 0)
+    errors = int(summary.get("errors") or 0)
+    skipped = int(summary.get("skipped") or 0)
+    fresh_total = int(summary.get("fresh_total") or 0)
+    fresh_passed = int(summary.get("fresh_passed") or 0)
+
+    if total <= 0:
+        reasons.append("sealed runner executed 0 cases")
+    if errors > 0:
+        reasons.append(f"sealed runner reported {errors} schema/execution error(s)")
+    if skipped > 0:
+        reasons.append(f"sealed runner reported {skipped} skipped case(s) (0-skip invariant)")
+    if fresh_total > 0 and fresh_passed < fresh_total:
+        reasons.append(f"fresh cases failed ({fresh_passed}/{fresh_total} passed)")
+
+    # Zero regressions against trusted main baseline passing cases.
+    base_cases = (baseline or {}).get("cases") or {}
+    for cid, prev_status in sorted(base_cases.items()):
+        got = cases.get(cid)
+        if prev_status == "pass" and got != "pass":
+            reasons.append(f"regression on main baseline case {cid}: pass -> {got!r}")
+
+    # Resolve PR kind and target clauses/tests from PR body + trusted ledger state (with paths.json fallback).
+    parsed = common.parse_pull_text(pr_body)
+    pr_kind = "build"
+    issue_rec: dict[str, Any] | None = None
+    if parsed.kind == common.UPKEEP_KIND:
+        pr_kind = "upkeep"
+    elif parsed.kind == common.REVERT_KIND:
+        pr_kind = "revert"
+    elif parsed.kind == common.ISSUE_KIND and parsed.number and state:
+        issue_rec = (state.get("issues") or {}).get(str(parsed.number))
+        if isinstance(issue_rec, dict):
+            pr_kind = str(issue_rec.get("kind") or issue_rec.get("issue_kind") or "build").lower()
+    if issue_rec is None and parsed.kind == common.ISSUE_KIND and paths_cfg is not None and changed_files:
+        classes = {paths_cfg.classify(p) for p in changed_files if p.strip()}
+        if classes and classes == {common.SHAPE}:
+            pr_kind = "shape"
+
+    if pr_kind in ("build", "bug_fix"):
+        req_tests = list((issue_rec or {}).get("required_tests") or [])
+        req_clauses = list((issue_rec or {}).get("clauses") or [])
+        if req_tests or req_clauses:
+            matched_any = False
+            for tid in req_tests:
+                st = cases.get(tid)
+                matched_any = True
+                if st != "pass":
+                    reasons.append(f"required test {tid} did not pass (status={st!r})")
+            for cl in req_clauses:
+                cl_info = clauses_map.get(cl)
+                if isinstance(cl_info, dict) and int(cl_info.get("total_cases") or 0) > 0:
+                    matched_any = True
+                    if not cl_info.get("passed"):
+                        reasons.append(
+                            f"required clause {cl} failed ({cl_info.get('passed_cases', 0)}/{cl_info.get('total_cases', 0)} passed)"
+                        )
+                else:
+                    prefix = f"{cl}/"
+                    cl_cases = [cid for cid in sorted(cases) if cid.startswith(prefix) or cid == cl]
+                    if cl_cases:
+                        matched_any = True
+                        for cid in cl_cases:
+                            if cases.get(cid) != "pass":
+                                reasons.append(f"required clause case {cid} did not pass (status={cases.get(cid)!r})")
+                    else:
+                        reasons.append(f"required clause {cl} matched 0 executed cases")
+            if not matched_any:
+                reasons.append("build issue specified required_tests/clauses but 0 cases were matched")
+        else:
+            # Strict fail-closed default when no target clause/test list is scoped: all cases must pass.
+            failing = [cid for cid, st in sorted(cases.items()) if st != "pass"]
+            if failing:
+                reasons.append(f"{len(failing)} case(s) failed: {', '.join(failing[:10])}")
+
+    return len(reasons) == 0, pr_kind, reasons
+
+
 def cmd_convert_comments(args: argparse.Namespace) -> int:
     raw = json.loads(pathlib.Path(args.comments).read_text(encoding="utf-8"))
     if not isinstance(raw, list):
@@ -390,6 +984,38 @@ def cmd_convert_comments(args: argparse.Namespace) -> int:
         if isinstance(prs, list):
             pr_numbers = {int(p["number"]) for p in prs if isinstance(p, dict) and p.get("number")}
     events = convert_github_comments(raw, pr_numbers=pr_numbers, repo_id=args.repo_id)
+    text = json.dumps(events, indent=2) + "\n"
+    if args.out:
+        pathlib.Path(args.out).write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def cmd_sync_github_events(args: argparse.Namespace) -> int:
+    comments = json.loads(pathlib.Path(args.comments).read_text(encoding="utf-8")) if args.comments and pathlib.Path(args.comments).is_file() else []
+    pulls = json.loads(pathlib.Path(args.prs).read_text(encoding="utf-8")) if args.prs and pathlib.Path(args.prs).is_file() else []
+    issues = json.loads(pathlib.Path(args.issues).read_text(encoding="utf-8")) if args.issues and pathlib.Path(args.issues).is_file() else []
+    users = json.loads(pathlib.Path(args.users).read_text(encoding="utf-8")) if args.users and pathlib.Path(args.users).is_file() else []
+    state = json.loads(pathlib.Path(args.state).read_text(encoding="utf-8")) if args.state and pathlib.Path(args.state).is_file() else None
+    ledger_lines = pathlib.Path(args.ledger).read_text(encoding="utf-8").splitlines() if args.ledger and pathlib.Path(args.ledger).is_file() else []
+    pr_files_raw = json.loads(pathlib.Path(args.pr_files).read_text(encoding="utf-8")) if args.pr_files and pathlib.Path(args.pr_files).is_file() else {}
+    pr_files = {int(k): list(v) for k, v in pr_files_raw.items() if isinstance(v, list)} if isinstance(pr_files_raw, dict) else {}
+    paths_cfg = common.Paths.from_text(pathlib.Path(args.paths).read_text(encoding="utf-8")) if args.paths and pathlib.Path(args.paths).is_file() else None
+
+    events = sync_github_events(
+        raw_comments=comments,
+        raw_pulls=pulls,
+        raw_issues=issues,
+        raw_users=users,
+        state=state,
+        ledger_lines=ledger_lines,
+        pr_files_by_number=pr_files,
+        paths_cfg=paths_cfg,
+        repo_id=args.repo_id,
+        min_age_days=args.min_age_days,
+        auto_calibrate=not args.no_auto_calibrate,
+    )
     text = json.dumps(events, indent=2) + "\n"
     if args.out:
         pathlib.Path(args.out).write_text(text, encoding="utf-8")
@@ -430,6 +1056,42 @@ def cmd_prepare_checks(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_evaluate_sealed_checks(args: argparse.Namespace) -> int:
+    sealed = json.loads(pathlib.Path(args.sealed_report).read_text(encoding="utf-8"))
+    baseline = json.loads(pathlib.Path(args.baseline).read_text(encoding="utf-8")) if args.baseline and pathlib.Path(args.baseline).is_file() else None
+    pr_body = pathlib.Path(args.pr_body_file).read_text(encoding="utf-8") if args.pr_body_file and pathlib.Path(args.pr_body_file).is_file() else ""
+    state = json.loads(pathlib.Path(args.state).read_text(encoding="utf-8")) if args.state and pathlib.Path(args.state).is_file() else None
+    paths_cfg = common.Paths.from_text(pathlib.Path(args.paths).read_text(encoding="utf-8")) if args.paths and pathlib.Path(args.paths).is_file() else None
+    changed_files = (
+        [ln.strip() for ln in pathlib.Path(args.changed_files_file).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if args.changed_files_file and pathlib.Path(args.changed_files_file).is_file()
+        else []
+    )
+    ok, pr_kind, reasons = evaluate_sealed_checks(
+        sealed_report=sealed,
+        baseline=baseline,
+        pr_body=pr_body,
+        state=state,
+        paths_cfg=paths_cfg,
+        changed_files=changed_files,
+    )
+    summary = sealed.get("summary") or {}
+    if not ok:
+        fmt = str(sealed.get("formatted_summary") or "").strip()
+        if fmt:
+            print(fmt)
+        print(f"ISSUE-TESTS FAILED (pr_kind={pr_kind}):")
+        for r in reasons:
+            print(f"  - {r}")
+        return 1
+    print(
+        f"[issue-tests] PASS (pr_kind={pr_kind}, total={summary.get('total', 0)}, "
+        f"passed={summary.get('passed', 0)}, pending_fail={summary.get('failed', 0)}, "
+        f"errors={summary.get('errors', 0)}, skipped={summary.get('skipped', 0)})"
+    )
+    return 0
+
+
 def cmd_extract_fresh(args: argparse.Namespace) -> int:
     state = json.loads(pathlib.Path(args.state).read_text(encoding="utf-8"))
     info = extract_fresh_cases_for_pr(state, args.pr, pathlib.Path(args.out_dir))
@@ -459,6 +1121,21 @@ def main(argv: list[str] | None = None) -> int:
     p_conv.add_argument("--out", default="")
     p_conv.set_defaults(func=cmd_convert_comments)
 
+    p_sync = sub.add_parser("sync-github-events")
+    p_sync.add_argument("--comments", default="")
+    p_sync.add_argument("--prs", default="")
+    p_sync.add_argument("--issues", default="")
+    p_sync.add_argument("--users", default="")
+    p_sync.add_argument("--state", default="")
+    p_sync.add_argument("--ledger", default="")
+    p_sync.add_argument("--pr-files", default="")
+    p_sync.add_argument("--paths", default="")
+    p_sync.add_argument("--repo-id", type=int, default=0)
+    p_sync.add_argument("--min-age-days", type=int, default=MIN_ACCOUNT_AGE_DAYS)
+    p_sync.add_argument("--no-auto-calibrate", action="store_true")
+    p_sync.add_argument("--out", default="")
+    p_sync.set_defaults(func=cmd_sync_github_events)
+
     p_scope = sub.add_parser("check-scope")
     p_scope.add_argument("--paths", required=True)
     p_scope.add_argument("--pr", required=True)
@@ -473,6 +1150,15 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--required", default=",".join(REQUIRED_CHECKS))
     p_chk.add_argument("--out", default="")
     p_chk.set_defaults(func=cmd_prepare_checks)
+
+    p_eval = sub.add_parser("evaluate-sealed-checks")
+    p_eval.add_argument("--sealed-report", required=True)
+    p_eval.add_argument("--baseline", default="")
+    p_eval.add_argument("--pr-body-file", default="")
+    p_eval.add_argument("--state", default="")
+    p_eval.add_argument("--paths", default="")
+    p_eval.add_argument("--changed-files-file", default="")
+    p_eval.set_defaults(func=cmd_evaluate_sealed_checks)
 
     p_fresh = sub.add_parser("extract-fresh-cases")
     p_fresh.add_argument("--state", required=True)

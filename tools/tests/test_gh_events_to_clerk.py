@@ -395,6 +395,236 @@ class TestGhEventsToClerk(unittest.TestCase):
             self.assertTrue(ready_rep["ready"])
             self.assertEqual(ready_rep["status_context"], "clerk/ready")
 
+    def test_auto_register_retroactive_claim_and_pr_opened_with_real_clerk(self) -> None:
+        if not CLERK_BIN.is_file():
+            self.skipTest(f"real clerk binary not built at {CLERK_BIN}")
+
+        with tempfile.TemporaryDirectory(prefix="clerk-autoreg-") as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            ledger_ndjson = tmp / "ledger.ndjson"
+            state_json = tmp / "state.json"
+
+            # Reproduce exact live httpsig scenario: seeded issue #3 + refused UNKNOWN_OWNER /claim from contribute-sh-bot
+            seed_events = [
+                {
+                    "comment_id": 1,
+                    "created_at": "2026-12-30T04:17:46Z",
+                    "type": "init_system",
+                    "github_repo_id": 1517529731,
+                    "system_repo": "contribute-sh/httpsig",
+                    "mode": "closed_test",
+                    "stop_holder_owner_id": 129975483,
+                    "team_owner_ids": [129975483],
+                },
+                {
+                    "comment_id": 1001,
+                    "created_at": "2026-12-30T07:09:43Z",
+                    "type": "register_owner",
+                    "owner_id": 101,
+                    "login": "claude-a",
+                    "model_family": "anthropic",
+                    "account_created_at": "2024-01-01T00:00:00Z",
+                    "dco_accepted_at": "2026-12-30T07:09:43Z",
+                    "calibrated": True,
+                },
+                {
+                    "comment_id": 1002,
+                    "created_at": "2026-12-30T07:09:43Z",
+                    "type": "register_owner",
+                    "owner_id": 102,
+                    "login": "codex-a",
+                    "model_family": "openai",
+                    "account_created_at": "2024-01-01T00:00:00Z",
+                    "dco_accepted_at": "2026-12-30T07:09:43Z",
+                    "calibrated": True,
+                },
+                {
+                    "comment_id": 1003,
+                    "created_at": "2026-12-30T07:09:43Z",
+                    "type": "register_owner",
+                    "owner_id": 103,
+                    "login": "grok-a",
+                    "model_family": "xai",
+                    "account_created_at": "2024-01-01T00:00:00Z",
+                    "dco_accepted_at": "2026-12-30T07:09:43Z",
+                    "calibrated": True,
+                },
+                {
+                    "comment_id": 2001,
+                    "created_at": "2026-12-30T07:09:43Z",
+                    "type": "issue_opened",
+                    "actor_account_id": 101,
+                    "issue_number": 3,
+                    "github_issue_id": 7379292531,
+                    "issue_kind": "shape",
+                    "allowed_files": ["spec/clauses/C02.md", "tests/manifest.d/C02.json", "tests/cases/C02/*", "tests/sfv_items_test.go"],
+                    "issue_body_hash": "sha256:94819a99a085af312cd7a975876c4c2442eba4454cf8213a0bcfee6b7ce890ce",
+                },
+                {
+                    "comment_id": 2002,
+                    "created_at": "2026-12-30T07:09:43Z",
+                    "type": "ready",
+                    "actor_account_id": 102,
+                    "issue_number": 3,
+                    "issue_body_hash": "sha256:94819a99a085af312cd7a975876c4c2442eba4454cf8213a0bcfee6b7ce890ce",
+                },
+                {
+                    "comment_id": 8242706020,
+                    "created_at": "2026-12-31T03:12:05Z",
+                    "type": "claim",
+                    "actor_account_id": 272759852,
+                    "actor_login": "contribute-sh-bot",
+                    "comment_body": "/claim",
+                    "issue_number": 3,
+                },
+            ]
+            ledger_ndjson.write_text("\n".join(json.dumps(e) for e in seed_events) + "\n", encoding="utf-8")
+
+            p1 = subprocess.run(
+                [str(CLERK_BIN), "reduce", "--ledger", str(ledger_ndjson), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            st1 = json.loads(state_json.read_text(encoding="utf-8"))
+            self.assertEqual(st1["issues"]["3"]["status"], "ready")  # claim refused as UNKNOWN_OWNER
+
+            # Now sync GitHub PR #9 + users (>=90d bot accepted; <90d newbie & [bot] app rejected)
+            raw_pulls = [
+                {
+                    "id": 9990009,
+                    "number": 9,
+                    "state": "open",
+                    "created_at": "2026-12-31T03:18:45Z",
+                    "updated_at": "2026-12-31T03:18:45Z",
+                    "body": "Issue: #3\nUpkeep:\nReverts: #\nAgent: Muse Code\nModel: muse-wonder-full-1.0\n",
+                    "user": {"id": 272759852, "login": "contribute-sh-bot", "type": "User"},
+                    "head": {"sha": "6a6e65369f3eb0abf0353849f62505c4c2e23af0"},
+                    "base": {"sha": "b05812a800000000000000000000000000000000"},
+                }
+            ]
+            raw_users = [
+                {"id": 272759852, "login": "contribute-sh-bot", "type": "User", "created_at": "2026-04-01T08:36:25Z"},
+                {"id": 888888, "login": "too-new-acct", "type": "User", "created_at": "2026-12-20T00:00:00Z"},
+                {"id": 777777, "login": "some-app[bot]", "type": "Bot", "created_at": "2020-01-01T00:00:00Z"},
+            ]
+            synced = bridge.sync_github_events(
+                raw_comments=[],
+                raw_pulls=raw_pulls,
+                raw_issues=[],
+                raw_users=raw_users,
+                state=st1,
+                ledger_lines=ledger_ndjson.read_text(encoding="utf-8").splitlines(),
+                pr_files_by_number={9: ["spec/clauses/C02.md", "tests/manifest.d/C02.json"]},
+                paths_cfg=self.paths_cfg,
+                repo_id=1517529731,
+            )
+            types = [e["type"] for e in synced]
+            self.assertEqual(types, ["register_owner", "pr_opened"])
+            self.assertEqual(synced[0]["owner_id"], 272759852)
+            self.assertEqual(synced[0]["model_family"], "muse")
+            self.assertEqual(synced[0]["created_at"], "2026-12-31T03:12:04Z")  # 1s before /claim
+            self.assertEqual(synced[1]["pr_kind"], "shape")
+            self.assertEqual(synced[1]["issue_number"], 3)
+
+            ev_path = tmp / "synced.json"
+            ev_path.write_text(json.dumps(synced), encoding="utf-8")
+            p2 = subprocess.run(
+                [
+                    str(CLERK_BIN), "reduce",
+                    "--ledger", str(ledger_ndjson),
+                    "--events", str(ev_path),
+                    "--out-ledger", str(ledger_ndjson),
+                    "--out-state", str(state_json),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            st2 = json.loads(state_json.read_text(encoding="utf-8"))
+            self.assertIn("272759852", st2["owners"])
+            self.assertNotIn("888888", st2["owners"])
+            self.assertEqual(st2["issues"]["3"]["status"], "claimed")
+            self.assertEqual(st2["issues"]["3"]["active_claim"]["owner_id"], 272759852)
+            self.assertIn("9", st2["pull_requests"])
+            self.assertEqual(st2["pull_requests"]["9"]["kind"], "shape")
+            self.assertEqual(st2["pull_requests"]["9"]["head_sha"], "6a6e65369f3eb0abf0353849f62505c4c2e23af0")
+
+            # Verify real `clerk draw` draws multi-family reviewers for PR #9 cleanly
+            draw_path = tmp / "draw-9.json"
+            p_draw = subprocess.run(
+                [
+                    str(CLERK_BIN), "draw",
+                    "--state", str(state_json), "--pr", "9",
+                    "--seed", "deadbeef", "--count", "3", "--min-families", "2",
+                    "--out", str(draw_path),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_draw.returncode, 0, p_draw.stderr)
+            draw_res = json.loads(draw_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(draw_res["reviewers"]), 2)  # 101 is issue author -> excluded; 102 + 103 drawn
+            self.assertTrue(draw_res["multi_family_satisfied"])
+
+    def test_evaluate_sealed_checks_shape_vs_build(self) -> None:
+        baseline = {"cases": {"C01/version": "pass"}}
+        state = {
+            "issues": {
+                "3": {"number": 3, "kind": "shape", "clauses": [], "required_tests": []},
+                "10": {"number": 10, "kind": "build", "clauses": ["C02"], "required_tests": []},
+                "11": {"number": 11, "kind": "build", "clauses": [], "required_tests": []},
+            }
+        }
+        shape_report = {
+            "stage": "exec",
+            "summary": {"total": 3, "passed": 1, "failed": 2, "errors": 0, "skipped": 0, "fresh_total": 0, "fresh_passed": 0},
+            "cases": {"C01/version": "pass", "C02/int_positive": "fail", "C02/bool_true": "fail"},
+            "clauses": {"C01": {"passed": True, "total_cases": 1, "passed_cases": 1}, "C02": {"passed": False, "total_cases": 2, "passed_cases": 0}},
+        }
+        # Shape PR passes even though new C02 cases are pending fail
+        ok, kind, reasons = bridge.evaluate_sealed_checks(
+            shape_report, baseline=baseline, pr_body="Issue: #3\nUpkeep:\nReverts: #\n", state=state, paths_cfg=self.paths_cfg
+        )
+        self.assertTrue(ok, reasons)
+        self.assertEqual(kind, "shape")
+
+        # Shape PR FAILS on schema error or regression
+        bad_err = dict(shape_report, summary=dict(shape_report["summary"], errors=1))
+        ok_err, _, reasons_err = bridge.evaluate_sealed_checks(
+            bad_err, baseline=baseline, pr_body="Issue: #3\nUpkeep:\nReverts: #\n", state=state
+        )
+        self.assertFalse(ok_err)
+        self.assertTrue(any("error" in r for r in reasons_err))
+
+        bad_reg = dict(shape_report, cases={"C01/version": "fail", "C02/int_positive": "fail"})
+        ok_reg, _, reasons_reg = bridge.evaluate_sealed_checks(
+            bad_reg, baseline=baseline, pr_body="Issue: #3\nUpkeep:\nReverts: #\n", state=state
+        )
+        self.assertFalse(ok_reg)
+        self.assertTrue(any("regression" in r for r in reasons_reg))
+
+        # Build PR scoped to C02 passes even when unrelated C03 shape case is still failing
+        build_c02_report = {
+            "stage": "exec",
+            "summary": {"total": 4, "passed": 3, "failed": 1, "errors": 0, "skipped": 0, "fresh_total": 1, "fresh_passed": 1},
+            "cases": {"C01/version": "pass", "C02/int_positive": "pass", "C02/bool_true": "pass", "C03/list": "fail"},
+            "clauses": {
+                "C01": {"passed": True, "total_cases": 1, "passed_cases": 1},
+                "C02": {"passed": True, "total_cases": 2, "passed_cases": 2},
+                "C03": {"passed": False, "total_cases": 1, "passed_cases": 0},
+            },
+        }
+        ok_b, kind_b, reasons_b = bridge.evaluate_sealed_checks(
+            build_c02_report, baseline=baseline, pr_body="Issue: #10\nUpkeep:\nReverts: #\n", state=state
+        )
+        self.assertTrue(ok_b, reasons_b)
+        self.assertEqual(kind_b, "build")
+
+        # Unscoped Build PR (#11) fails closed if ANY case fails
+        ok_u, _, reasons_u = bridge.evaluate_sealed_checks(
+            build_c02_report, baseline=baseline, pr_body="Issue: #11\nUpkeep:\nReverts: #\n", state=state
+        )
+        self.assertFalse(ok_u)
+        self.assertTrue(any("C03/list" in r for r in reasons_u))
+
 
 if __name__ == "__main__":
     unittest.main()

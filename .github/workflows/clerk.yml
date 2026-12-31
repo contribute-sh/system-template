@@ -104,26 +104,26 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           MAIN_SHA: ${{ github.sha }}
           CLERK_BIN: ${{ vars.CLERK_BIN || '_clerk/bin/clerk' }}
-          CLERK_AUTOMERGE: ${{ vars.CLERK_AUTOMERGE || 'false' }}
+          CLERK_AUTOMERGE: ${{ vars.CLERK_AUTOMERGE || 'true' }}
           RUN_SEALED_CASES: ${{ vars.RUN_SEALED_CASES_SCRIPT || '_check-runner/scripts/run_sealed_cases.py' }}
           SEALED_GO_PKG: ${{ vars.SEALED_GO_PKG || '' }}
         run: |
           set -euo pipefail
 
-          # 1. Drain GitHub comments since (last_reconciled_at - 5m) and convert to canonical Clerk Event JSON (#6)
+          # 1. Drain GitHub comments, PRs, open issues, PR files, and unregistered >=90d user profiles
           python3 - <<'PY'
-          import datetime as dt, json, os, pathlib, urllib.request
+          import datetime as dt, json, os, pathlib, urllib.parse, urllib.request
 
           repo = os.environ["TARGET_REPO"]
           token = os.environ["CLERK_TOKEN"]
           state_path = pathlib.Path("_ledger/state.json")
+          ledger_path = pathlib.Path("_ledger/ledger.ndjson")
+          st = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
           since = None
-          if state_path.is_file():
-              st = json.loads(state_path.read_text(encoding="utf-8"))
-              last = (st.get("meta") or {}).get("last_reconciled_at") or st.get("last_reconciled_at")
-              if last:
-                  ts = dt.datetime.fromisoformat(last.replace("Z", "+00:00")) - dt.timedelta(minutes=5)
-                  since = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+          last = (st.get("meta") or {}).get("last_reconciled_at") or st.get("last_reconciled_at")
+          if last:
+              ts = dt.datetime.fromisoformat(last.replace("Z", "+00:00")) - dt.timedelta(minutes=5)
+              since = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
 
           def gh_get(url):
               req = urllib.request.Request(
@@ -133,20 +133,86 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as resp:
                   return json.loads(resp.read().decode("utf-8"))
 
+          repo_meta = gh_get(f"https://api.github.com/repos/{repo}")
+          repo_id = int(repo_meta.get("id") or (st.get("meta") or {}).get("github_repo_id") or 0)
+
           comments_url = f"https://api.github.com/repos/{repo}/issues/comments?per_page=100"
           if since:
               comments_url += f"&since={since}"
           comments = gh_get(comments_url)
-          open_prs = gh_get(f"https://api.github.com/repos/{repo}/pulls?state=open&per_page=100")
+          all_prs = gh_get(f"https://api.github.com/repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=50")
+          open_prs = [p for p in all_prs if str(p.get("state") or "").lower() == "open"]
+          open_issues = gh_get(f"https://api.github.com/repos/{repo}/issues?state=open&per_page=100")
 
+          # Fetch changed file names for open PRs (and newly merged PRs not yet in ledger state)
+          existing_prs = st.get("pull_requests") or {}
+          pr_files = {}
+          for pr in all_prs:
+              num = int(pr.get("number") or 0)
+              if num <= 0:
+                  continue
+              is_open = str(pr.get("state") or "").lower() == "open"
+              ex = existing_prs.get(str(num))
+              head_sha = str((pr.get("head") or {}).get("sha") or "")
+              if is_open or (ex is None and pr.get("merged_at")) or (ex and ex.get("head_sha") != head_sha):
+                  files_resp = gh_get(f"https://api.github.com/repos/{repo}/pulls/{num}/files?per_page=100")
+                  pr_files[str(num)] = [str(f.get("filename") or "") for f in files_resp if f.get("filename")]
+
+          # Discover unregistered actor logins from comments, PRs, issues, and existing ledger.ndjson
+          known_ids = set((st.get("owners") or {}).keys()) | set((st.get("machine_to_owner") or {}).keys())
+          candidate_logins = {}
+          for item in comments + all_prs + open_issues:
+              u = item.get("user") or {}
+              uid = int(u.get("id") or 0)
+              login = str(u.get("login") or "").strip()
+              utype = str(u.get("type") or "User")
+              if uid > 0 and login and str(uid) not in known_ids and utype == "User" and not login.endswith("[bot]"):
+                  candidate_logins[uid] = login
+          if ledger_path.is_file():
+              for line in ledger_path.read_text(encoding="utf-8").splitlines():
+                  s = line.strip()
+                  if not s:
+                      continue
+                  try:
+                      ev = json.loads(s)
+                  except ValueError:
+                      continue
+                  uid = int(ev.get("actor_account_id") or 0)
+                  login = str(ev.get("actor_login") or "").strip()
+                  if uid > 0 and login and str(uid) not in known_ids and not login.endswith("[bot]"):
+                      candidate_logins[uid] = login
+
+          users = []
+          for uid, login in sorted(candidate_logins.items()):
+              try:
+                  users.append(gh_get(f"https://api.github.com/users/{urllib.parse.quote(login, safe='')}"))
+              except Exception as exc:
+                  print(f"[clerk] Warning: failed to fetch user profile for {login}: {exc}")
+
+          pathlib.Path("/tmp/raw_gh_repo_id.txt").write_text(str(repo_id) + "\n", encoding="utf-8")
           pathlib.Path("/tmp/raw_gh_comments.json").write_text(json.dumps(comments, indent=2) + "\n", encoding="utf-8")
+          pathlib.Path("/tmp/raw_gh_all_prs.json").write_text(json.dumps(all_prs, indent=2) + "\n", encoding="utf-8")
           pathlib.Path("/tmp/raw_gh_prs.json").write_text(json.dumps(open_prs, indent=2) + "\n", encoding="utf-8")
-          print(f"[clerk] Drained {len(comments)} comment(s) and {len(open_prs)} open PR(s) (cursor overlap -5m)")
+          pathlib.Path("/tmp/raw_gh_issues.json").write_text(json.dumps(open_issues, indent=2) + "\n", encoding="utf-8")
+          pathlib.Path("/tmp/raw_gh_pr_files.json").write_text(json.dumps(pr_files, indent=2) + "\n", encoding="utf-8")
+          pathlib.Path("/tmp/raw_gh_users.json").write_text(json.dumps(users, indent=2) + "\n", encoding="utf-8")
+          print(
+              f"[clerk] Drained {len(comments)} comment(s), {len(open_prs)} open PR(s) "
+              f"({len(all_prs)} recent), {len(open_issues)} open issue(s), {len(users)} candidate user(s)"
+          )
           PY
 
-          python3 repo/tools/gh_events_to_clerk.py convert-comments \
+          REPO_ID="$(tr -d '[:space:]' < /tmp/raw_gh_repo_id.txt)"
+          python3 repo/tools/gh_events_to_clerk.py sync-github-events \
             --comments /tmp/raw_gh_comments.json \
-            --prs /tmp/raw_gh_prs.json \
+            --prs /tmp/raw_gh_all_prs.json \
+            --issues /tmp/raw_gh_issues.json \
+            --users /tmp/raw_gh_users.json \
+            --state _ledger/state.json \
+            --ledger _ledger/ledger.ndjson \
+            --pr-files /tmp/raw_gh_pr_files.json \
+            --paths repo/tools/paths.json \
+            --repo-id "${REPO_ID:-0}" \
             --out /tmp/clerk_events.json
 
           "${CLERK_BIN}" reduce \
@@ -156,34 +222,14 @@ jobs:
             --out-state _ledger/state.json \
             --redraw-hours 6
 
-          # 2. Persist updated append-only ledger branch atomically (rebase retry, fail loudly if all 5 attempts fail)
-          (
-            cd _ledger
-            git config user.name "contribute-sh-clerk[bot]"
-            git config user.email "contribute-sh-clerk[bot]@users.noreply.github.com"
-            git add ledger.ndjson state.json
-            if ! git diff --cached --quiet; then
-              git commit -m "clerk: atomic reduce run ${RUN_ID}"
-              PUSHED="false"
-              for attempt in 1 2 3 4 5; do
-                if git push origin HEAD:ledger; then
-                  PUSHED="true"
-                  break
-                fi
-                git pull --rebase origin ledger
-              done
-              if [ "${PUSHED}" != "true" ]; then
-                echo "ERROR: failed to push updated ledger after 5 attempts" >&2
-                exit 1
-              fi
-            fi
-          )
-
-          # 3. For each open PR: draw 3 multi-family reviewers, build prose-stripped bundle (strip_prose=True + Tests=2),
-          #    normalize real GitHub check runs (all 5 required checks), execute reviewer fresh cases via sealed runner,
-          #    evaluate `clerk can-merge`, publish `clerk/ready`, and auto-merge via Clerk App token (#7)
+          # 2. For each open PR: draw 3 multi-family reviewers (+ idempotent PR comment), build prose-stripped bundle,
+          #    normalize real GitHub check runs (all 5 required checks), record checks_reported, execute reviewer fresh
+          #    cases via sealed runner, evaluate `clerk can-merge`, publish `clerk/ready`, and auto-merge via Clerk App token (#7)
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, re, shutil, subprocess, tempfile, urllib.request
+          import datetime as dt, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, urllib.request
+
+          sys.path.insert(0, str(pathlib.Path("repo/tools").resolve()))
+          import gh_events_to_clerk as bridge
 
           repo = os.environ["TARGET_REPO"]
           token = os.environ["CLERK_TOKEN"]
@@ -226,11 +272,38 @@ jobs:
                   raw = resp.read().decode("utf-8")
                   return json.loads(raw) if raw.strip() else {}
 
+          def reduce_followup(events):
+              if not events:
+                  return
+              ev_path = pathlib.Path("/tmp/clerk_followup_events.json")
+              ev_path.write_text(json.dumps(events, indent=2) + "\n", encoding="utf-8")
+              subprocess.run(
+                  [
+                      clerk_bin, "reduce",
+                      "--ledger", "_ledger/ledger.ndjson",
+                      "--events", str(ev_path),
+                      "--out-ledger", "_ledger/ledger.ndjson",
+                      "--out-state", "_ledger/state.json",
+                      "--redraw-hours", "6",
+                  ],
+                  check=True,
+              )
+
           pulls = json.loads(pathlib.Path("/tmp/raw_gh_prs.json").read_text(encoding="utf-8"))
+          pr_files_map = json.loads(pathlib.Path("/tmp/raw_gh_pr_files.json").read_text(encoding="utf-8"))
+          now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          followup_events = []
+
           for pr in pulls:
               num = str(pr["number"])
+              pr_int = int(pr["number"])
+              gh_pr_id = int(pr.get("id") or pr_int)
               head_sha = pr["head"]["sha"]
               base_sha = pr["base"]["sha"]
+              changed_files = list(pr_files_map.get(num) or [])
+
+              state = json.loads(pathlib.Path("_ledger/state.json").read_text(encoding="utf-8"))
+              pr_rec = (state.get("pull_requests") or {}).get(num)
 
               # Fetch real check runs on head_sha and normalize with all 5 required checks (fail-closed)
               raw_runs = gh("GET", f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100")
@@ -247,11 +320,39 @@ jobs:
                   check=True,
               )
 
+              # Check if all 5 required checks passed on head_sha; record checks_reported immediately for #9 self-fix
+              norm_checks = json.loads(checks_path.read_text(encoding="utf-8"))
+              passed_names = {
+                  str(r.get("name") or "").strip().lower()
+                  for r in norm_checks.get("check_runs", [])
+                  if str(r.get("status") or "").lower() == "completed"
+                  and str(r.get("conclusion") or "").lower() == "success"
+              }
+              all_five_green = all(req.lower() in passed_names for req in norm_checks.get("required_checks", []))
+              if pr_rec is not None and all_five_green and (
+                  not pr_rec.get("checks_green") or pr_rec.get("checks_head_sha") != head_sha
+              ):
+                  reduce_followup([
+                      bridge.build_checks_reported_event(
+                          pr_number=pr_int,
+                          gh_pr_id=gh_pr_id,
+                          head_sha=head_sha,
+                          checks_green=True,
+                          created_at=now_iso,
+                          changed_files=changed_files,
+                      )
+                  ])
+                  state = json.loads(pathlib.Path("_ledger/state.json").read_text(encoding="utf-8"))
+                  pr_rec = (state.get("pull_requests") or {}).get(num)
+
               # Fetch PR head git object for merge-tree & bundle verification (never executed on host!)
               subprocess.run(["git", "-C", "repo", "fetch", "--no-tags", "origin", f"pull/{num}/head"], check=False)
 
-              # Draw 3 reviewers across >= 2 model families (G2)
+              # Draw 3 reviewers across >= 2 model families (G2) and record/announce assignment idempotently
               seed = hashlib.sha256(f"{repo}:{num}:{head_sha}".encode("utf-8")).hexdigest()
+              draw_path = pathlib.Path(f"/tmp/draw-{num}.json")
+              if draw_path.exists():
+                  draw_path.unlink()
               subprocess.run(
                   [
                       clerk_bin, "draw",
@@ -260,10 +361,38 @@ jobs:
                       "--seed", seed,
                       "--count", "3",
                       "--min-families", "2",
-                      "--out", f"/tmp/draw-{num}.json",
+                      "--out", str(draw_path),
                   ],
                   check=False,
               )
+              if pr_rec is not None and draw_path.is_file():
+                  draw_res = json.loads(draw_path.read_text(encoding="utf-8"))
+                  reviewers = draw_res.get("reviewers") or []
+                  if reviewers and not (pr_rec.get("review_assignments") or []):
+                      followup_events.append(
+                          bridge.build_assign_reviewers_event(
+                              pr_number=pr_int,
+                              gh_pr_id=gh_pr_id,
+                              head_sha=head_sha,
+                              reviewer_owner_ids=[int(r["owner_id"]) for r in reviewers],
+                              created_at=now_iso,
+                          )
+                      )
+                      marker = f"<!-- clerk-draw:pr={num}:sha={head_sha[:12]} -->"
+                      existing_comments = gh("GET", f"repos/{repo}/issues/{num}/comments?per_page=100")
+                      if not any(marker in str(c.get("body") or "") for c in existing_comments):
+                          rlist = ", ".join(f"`{r['login']}` ({r['model_family']})" for r in reviewers)
+                          req_confs = 2 if str(pr_rec.get("kind") or "") in ("shape", "upkeep") else 1
+                          comment_body = (
+                              f"[clerk] Drawn reviewers for PR #{num} at `{head_sha[:12]}` "
+                              f"(needs {req_confs} confirmation(s), multi-family={draw_res.get('multi_family_satisfied')}): "
+                              f"{rlist}\n\n"
+                              f"Review strictly from the prose-stripped diff and clause spec inside `check-runner`, "
+                              f"then post `/confirm {head_sha[:12]}` or `/object <reason>` with rationale and a fresh test case.\n"
+                              f"{marker}\n"
+                          )
+                          gh("POST", f"repos/{repo}/issues/{num}/comments", {"body": comment_body})
+                          print(f"[clerk] Posted reviewer draw comment on PR #{num}: {rlist}")
 
               # Build mandatory prose-stripped review bundle (G1: strip_prose=True + Tests=2 anchor)
               subprocess.run(
@@ -337,8 +466,16 @@ jobs:
 
               proc = subprocess.run(can_merge_cmd, capture_output=True, text=True, check=False)
               ready = proc.returncode == 0
+              print(f"[clerk] can-merge PR #{num} rc={proc.returncode}: {(proc.stdout or proc.stderr).strip()}")
               status_state = "success" if ready else "pending"
-              desc = "All Clerk gates passed (clerk/ready)" if ready else "Awaiting checks, confirmations, or fresh cases"
+              desc = "All Clerk gates passed (clerk/ready)"
+              if not ready:
+                  try:
+                      rep = json.loads(proc.stdout)
+                      reasons = rep.get("reasons") or []
+                      desc = f"Waiting: {reasons[0]}" if reasons else "Awaiting checks, confirmations, or fresh cases"
+                  except ValueError:
+                      desc = "Awaiting checks, confirmations, or fresh cases"
               gh(
                   "POST",
                   f"repos/{repo}/statuses/{head_sha}",
@@ -346,13 +483,50 @@ jobs:
               )
 
               if ready and automerge:
-                  gh(
+                  merge_resp = gh(
                       "PUT",
                       f"repos/{repo}/pulls/{num}/merge",
                       {"sha": head_sha, "merge_method": "merge"},
                   )
-                  print(f"[clerk] Auto-merged PR #{num} at {head_sha[:7]} via Clerk App token")
+                  merge_sha = str(merge_resp.get("sha") or "")
+                  if merge_sha:
+                      followup_events.append(
+                          bridge.build_pr_merged_event(
+                              pr_number=pr_int,
+                              gh_pr_id=gh_pr_id,
+                              head_sha=head_sha,
+                              base_sha=base_sha,
+                              merge_commit_sha=merge_sha,
+                              created_at=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          )
+                      )
+                  print(f"[clerk] Auto-merged PR #{num} at {head_sha[:7]} (merge={merge_sha[:7]}) via Clerk App token")
+
+          reduce_followup(followup_events)
           PY
+
+          # 3. Persist updated append-only ledger branch atomically (rebase retry, fail loudly if all 5 attempts fail)
+          (
+            cd _ledger
+            git config user.name "contribute-sh-clerk[bot]"
+            git config user.email "contribute-sh-clerk[bot]@users.noreply.github.com"
+            git add ledger.ndjson state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "clerk: atomic reduce run ${RUN_ID}"
+              PUSHED="false"
+              for attempt in 1 2 3 4 5; do
+                if git push origin HEAD:ledger; then
+                  PUSHED="true"
+                  break
+                fi
+                git pull --rebase origin ledger
+              done
+              if [ "${PUSHED}" != "true" ]; then
+                echo "ERROR: failed to push updated ledger after 5 attempts" >&2
+                exit 1
+              fi
+            fi
+          )
 
           # 4. On push to main: check for red main baseline regression (auto-revert with real PR number) and release gate (#15, #17)
           if [ "${EVENT_NAME}" = "push" ] || [ "${EVENT_NAME}" = "workflow_run" ] || [ "${EVENT_NAME}" = "schedule" ]; then
