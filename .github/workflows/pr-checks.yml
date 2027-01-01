@@ -44,11 +44,11 @@ jobs:
           path: _ledger
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.1
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.1
+          ref: v1.0.2
           path: _check-runner
           persist-credentials: false
 
@@ -179,11 +179,11 @@ jobs:
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.1
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.1
+          ref: v1.0.2
           path: _check-runner
           persist-credentials: false
 
@@ -263,11 +263,11 @@ jobs:
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.1
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.1
+          ref: v1.0.2
           path: _check-runner
           persist-credentials: false
 
@@ -394,11 +394,11 @@ jobs:
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.1
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.1
+          ref: v1.0.2
           path: _check-runner
           persist-credentials: false
 
@@ -539,11 +539,11 @@ jobs:
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.1
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.1
+          ref: v1.0.2
           path: _check-runner
           persist-credentials: false
 
