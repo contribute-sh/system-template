@@ -3,7 +3,7 @@ name: Arbiter
 # Automated 6-primitive Arbiter workflow (replaces manual visit.py):
 # - Serialized via `concurrency: { group: arbiter-ledger, cancel-in-progress: false }` so bursts never drop commands.
 # - NEVER triggers on `pull_request_target` and NEVER executes untrusted PR code on the host (only trusted `main` + `ledger`).
-# - Checks out pinned `contribute-sh/arbiter@v1.1.1` and `contribute-sh/check-runner@v1.0.1` natively in Actions.
+# - Checks out pinned `contribute-sh/arbiter@v1.1.1` and `contribute-sh/check-runner@v1.0.2` natively in Actions.
 # - Converts GitHub REST comments to canonical Arbiter Event JSON via `tools/gh_events_to_arbiter.py`,
 #   runs `arbiter reduce` atomically (#6), draws 3 multi-family reviewers (`arbiter draw`, G2),
 #   builds prose-stripped review bundles (`arbiter bundle`, strip_prose=True + Tests=2, G1),
@@ -75,11 +75,11 @@ jobs:
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.1
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.1
+          ref: v1.0.2
           path: _check-runner
           persist-credentials: false
 
