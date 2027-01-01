@@ -8,11 +8,12 @@
     "SPEC.md",
     "manifest.json",
     "cases/**",
-    "suites/**",
-    ".gitmodules"
+    "suites/**"
   ],
   "upkeep": [
     ".github/**",
+    ".cargo/**",
+    ".gitmodules",
     "harness/**",
     "tools/**",
     "rehearsals/**",
@@ -28,6 +29,9 @@
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
+    "**/vendor/**",
+    "**/go.work",
+    "**/go.work.sum",
     "**/requirements*.txt",
     "**/pyproject.toml",
     "**/package.json",

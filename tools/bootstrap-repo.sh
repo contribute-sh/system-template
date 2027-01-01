@@ -23,7 +23,8 @@ PHASE="all"
 ARBITER_APP_ID=""
 STOP_HOLDER_ID=""
 DEPUTY_ID="0"
-LEDGER_MODE="closed_test"
+LEDGER_MODE="public_minimal"
+CLOSED_TEST_MACHINE_ID="0"
 
 usage() {
   cat <<'EOF'
@@ -43,7 +44,8 @@ Options:
   --stop-holder-id <int64>             Numeric GitHub user ID of Emergency Stop Holder
   --steward-id <int64>                 Alias for --stop-holder-id
   --deputy-id <int64>                  Numeric GitHub user ID of Deputy (default: 0)
-  --mode <closed_test|public_minimal>  Initial ledger mode (default: closed_test)
+  --mode <public_minimal|closed_test>  Initial ledger mode (default: public_minimal)
+  --closed-test-machine-id <int64>     Required numeric GitHub ID of shared machine account when --mode closed_test
   -h, --help                           Show this help
 EOF
 }
@@ -56,6 +58,7 @@ while [[ $# -gt 0 ]]; do
     --stop-holder-id|--steward-id) STOP_HOLDER_ID="$2"; shift 2 ;;
     --deputy-id) DEPUTY_ID="$2"; shift 2 ;;
     --mode) LEDGER_MODE="$2"; shift 2 ;;
+    --closed-test-machine-id) CLOSED_TEST_MACHINE_ID="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
   esac
@@ -68,6 +71,16 @@ fi
 
 if [[ "$PHASE" != "init" && "$PHASE" != "protect" && "$PHASE" != "all" ]]; then
   echo "ERROR: --phase must be one of init|protect|all (got $PHASE)" >&2
+  exit 2
+fi
+
+if [[ "$LEDGER_MODE" != "public_minimal" && "$LEDGER_MODE" != "closed_test" ]]; then
+  echo "ERROR: --mode must be public_minimal or closed_test (got $LEDGER_MODE)" >&2
+  exit 2
+fi
+
+if [[ "$LEDGER_MODE" == "closed_test" && ( ! "$CLOSED_TEST_MACHINE_ID" =~ ^[0-9]+$ || "$CLOSED_TEST_MACHINE_ID" -le 0 ) ]]; then
+  echo "ERROR: --mode closed_test requires a positive numeric --closed-test-machine-id to prevent public [virtual_actor] spoofing" >&2
   exit 2
 fi
 
@@ -160,7 +173,8 @@ init_orphan_ledger_branch() {
     --argjson repo_id "$repo_id" \
     --argjson stop_holder "$STOP_HOLDER_ID" \
     --argjson deputy "$DEPUTY_ID" \
-    '{comment_id: 1, created_at: $ts, type: "init_system", system_repo: $repo, github_repo_id: $repo_id, mode: $mode, stop_holder_owner_id: $stop_holder, deputy_owner_id: $deputy, team_owner_ids: ([$stop_holder, $deputy] | map(select(. > 0)) | unique)}' \
+    --argjson machine_id "$CLOSED_TEST_MACHINE_ID" \
+    '{comment_id: 1, created_at: $ts, type: "init_system", system_repo: $repo, github_repo_id: $repo_id, mode: $mode, stop_holder_owner_id: $stop_holder, deputy_owner_id: $deputy, team_owner_ids: ([$stop_holder, $deputy] | map(select(. > 0)) | unique)} + (if $machine_id > 0 then {closed_test_machine_account_id: $machine_id} else {} end)' \
     > "${clone_dir}/ledger.ndjson"
 
   printf '[]\n' > "${tmp_dir}/empty_events.json"
@@ -177,7 +191,8 @@ init_orphan_ledger_branch() {
       --argjson repo_id "$repo_id" \
       --argjson stop_holder "$STOP_HOLDER_ID" \
       --argjson deputy "$DEPUTY_ID" \
-      '{meta: {schema_version: "2.0.0", system_repo: $repo, github_repo_id: $repo_id, mode: $mode, stop_holder_owner_id: $stop_holder, deputy_owner_id: $deputy, team_owner_ids: ([$stop_holder, $deputy] | map(select(. > 0)) | unique)}, system: {stopped: false, merges_paused: false}, owners: {}, issues: {}, pull_requests: {}}' \
+      --argjson machine_id "$CLOSED_TEST_MACHINE_ID" \
+      '{meta: ({schema_version: "2.0.0", system_repo: $repo, github_repo_id: $repo_id, mode: $mode, stop_holder_owner_id: $stop_holder, deputy_owner_id: $deputy, team_owner_ids: ([$stop_holder, $deputy] | map(select(. > 0)) | unique)} + (if $machine_id > 0 then {closed_test_machine_account_id: $machine_id} else {} end)), system: {stopped: false, merges_paused: false}, owners: {}, issues: {}, pull_requests: {}}' \
       > "${clone_dir}/state.json"
   fi
 
@@ -229,27 +244,20 @@ enforce_merge_commits_and_release_env() {
 }
 
 attach_classic_branch_protection() {
+  if [[ -z "$ARBITER_APP_ID" || ! "$ARBITER_APP_ID" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR (H-6): --arbiter-app-id <int> is required for branch protection (refusing app_id=-1 fallback)." >&2
+    exit 1
+  fi
   echo "[bootstrap:e-fallback] Attaching Classic Branch Protection on 'main' (enforce_admins=true, strict=true, arbiter/ready + 5 checks)..."
   local checks_json
-  if [[ -n "$ARBITER_APP_ID" ]]; then
-    checks_json="$(jq -cn --argjson app "$ARBITER_APP_ID" '[
-      {"context": "arbiter/ready", "app_id": $app},
-      {"context": "scope", "app_id": 15368},
-      {"context": "build", "app_id": 15368},
-      {"context": "issue-tests", "app_id": 15368},
-      {"context": "no-regressions", "app_id": 15368},
-      {"context": "size-and-format", "app_id": 15368}
-    ]')"
-  else
-    checks_json='[
-      {"context": "arbiter/ready", "app_id": -1},
-      {"context": "scope", "app_id": 15368},
-      {"context": "build", "app_id": 15368},
-      {"context": "issue-tests", "app_id": 15368},
-      {"context": "no-regressions", "app_id": 15368},
-      {"context": "size-and-format", "app_id": 15368}
-    ]'
-  fi
+  checks_json="$(jq -cn --argjson app "$ARBITER_APP_ID" '[
+    {"context": "arbiter/ready", "app_id": $app},
+    {"context": "scope", "app_id": 15368},
+    {"context": "build", "app_id": 15368},
+    {"context": "issue-tests", "app_id": 15368},
+    {"context": "no-regressions", "app_id": 15368},
+    {"context": "size-and-format", "app_id": 15368}
+  ]')"
 
   local payload
   payload="$(jq -cn --argjson checks "$checks_json" '{
@@ -272,18 +280,20 @@ attach_classic_branch_protection() {
 }
 
 attach_main_ruleset_with_fallback() {
+  if [[ -z "$ARBITER_APP_ID" || ! "$ARBITER_APP_ID" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR (H-6): --arbiter-app-id <int> is required when protecting main/ledger branches." >&2
+    exit 1
+  fi
   echo "[bootstrap:e] Configuring Repository Ruleset on 'main' (Arbiter App exclusive push/merge + required arbiter/ready)..."
   local ruleset_name="Arbiter Exclusive Main Protection"
   local existing_id=""
   existing_id="$(gh api "repos/${REPO}/rulesets" 2>/dev/null \
     | jq -r --arg name "$ruleset_name" '.[]? | select(.name == $name) | .id' | head -n1 || true)"
 
-  local bypass_json="[]"
-  local arbiter_check_json='{"context": "arbiter/ready"}'
-  if [[ -n "$ARBITER_APP_ID" ]]; then
-    bypass_json="$(jq -cn --argjson app "$ARBITER_APP_ID" '[{"actor_id": $app, "actor_type": "Integration", "bypass_mode": "always"}]')"
-    arbiter_check_json="$(jq -cn --argjson app "$ARBITER_APP_ID" '{"context": "arbiter/ready", "integration_id": $app}')"
-  fi
+  local bypass_json
+  local arbiter_check_json
+  bypass_json="$(jq -cn --argjson app "$ARBITER_APP_ID" '[{"actor_id": $app, "actor_type": "Integration", "bypass_mode": "always"}]')"
+  arbiter_check_json="$(jq -cn --argjson app "$ARBITER_APP_ID" '{"context": "arbiter/ready", "integration_id": $app}')"
 
   local payload
   payload="$(jq -cn \
@@ -350,12 +360,52 @@ attach_main_ruleset_with_fallback() {
 }
 
 protect_ledger_branch() {
-  echo "[bootstrap:e2] Protecting append-only 'ledger' branch against force pushes and deletions..."
-  local payload='{"required_status_checks":null,"enforce_admins":true,"required_pull_request_reviews":null,"restrictions":null,"allow_force_pushes":false,"allow_deletions":false}'
-  printf '%s' "$payload" | gh api -X PUT \
+  echo "[bootstrap:e2] Configuring Repository Ruleset on 'ledger' (Arbiter App exclusive append-only pushes: H-6)..."
+  local ruleset_name="Arbiter Exclusive Ledger Protection"
+  local existing_id=""
+  existing_id="$(gh api "repos/${REPO}/rulesets" 2>/dev/null \
+    | jq -r --arg name "$ruleset_name" '.[]? | select(.name == $name) | .id' | head -n1 || true)"
+
+  local bypass_json
+  bypass_json="$(jq -cn --argjson app "$ARBITER_APP_ID" '[{"actor_id": $app, "actor_type": "Integration", "bypass_mode": "always"}]')"
+  local rs_payload
+  rs_payload="$(jq -cn --arg name "$ruleset_name" --argjson bypass "$bypass_json" '{
+    name: $name,
+    target: "branch",
+    enforcement: "active",
+    bypass_actors: $bypass,
+    conditions: {
+      ref_name: {
+        include: ["refs/heads/ledger"],
+        exclude: []
+      }
+    },
+    rules: [
+      { type: "deletion" },
+      { type: "non_fast_forward" },
+      { type: "update" }
+    ]
+  }')"
+
+  local method="POST"
+  local endpoint="repos/${REPO}/rulesets"
+  if [[ -n "$existing_id" ]]; then
+    method="PUT"
+    endpoint="repos/${REPO}/rulesets/${existing_id}"
+  fi
+
+  if printf '%s' "$rs_payload" | gh api -X "$method" \
     -H "Accept: application/vnd.github+json" \
-    "repos/${REPO}/branches/ledger/protection" --input - >/dev/null || \
-    echo "[bootstrap:e2] WARNING: could not apply ledger branch protection (verify ledger branch exists)."
+    "$endpoint" --input - >/dev/null 2>&1; then
+    echo "[bootstrap:e2] Repository Ruleset '${ruleset_name}' active on ${REPO}:ledger (Arbiter App exclusive)."
+  else
+    echo "[bootstrap:e2] Ruleset unavailable on ledger; falling back to Classic Branch Protection..."
+    local payload='{"required_status_checks":null,"enforce_admins":true,"required_pull_request_reviews":null,"restrictions":null,"allow_force_pushes":false,"allow_deletions":false}'
+    printf '%s' "$payload" | gh api -X PUT \
+      -H "Accept: application/vnd.github+json" \
+      "repos/${REPO}/branches/ledger/protection" --input - >/dev/null || \
+      echo "[bootstrap:e2] WARNING: could not apply ledger branch protection (verify ledger branch exists)."
+  fi
 }
 
 if [[ "$PHASE" == "init" || "$PHASE" == "all" ]]; then
