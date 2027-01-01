@@ -2,7 +2,7 @@ name: Scope Gate
 
 # Security invariants:
 # - Provisioned via Dec 2, 2026 path-scoped Actions policy strictly for `.github/workflows/scope.yml`.
-# - Checks out ONLY trusted `main`, `ledger`, and pinned `contribute-sh/arbiter@v1.1.0` (NEVER PR head code!).
+# - Checks out ONLY trusted `main`, `ledger`, and pinned `contribute-sh/arbiter@v1.1.1` (NEVER PR head code!).
 # - Zero job-level `if:` skip conditions across shape, build, upkeep, revert, amendment.
 # - Strictly enforces `tools/paths.json` (rejecting `.github/**`, `harness/**`, `tools/**`,
 #   `check-runner.lock`, `CLAUDE.md`, `AGENTS.md`, etc. on non-upkeep PRs) for both
@@ -42,11 +42,11 @@ jobs:
           path: _ledger
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/arbiter@v1.1.0
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.1
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/arbiter
-          ref: v1.1.0
+          ref: v1.1.1
           path: _arbiter
           persist-credentials: false
 
@@ -90,6 +90,12 @@ jobs:
                   return json.loads(resp.read().decode("utf-8"))
 
           pr = gh_get(f"repos/{repo}/pulls/{pr_num}")
+          expected_head = os.environ["HEAD_SHA"].strip()
+          live_head = str((pr.get("head") or {}).get("sha") or "").strip()
+          if not expected_head or live_head != expected_head:
+              raise SystemExit(
+                  f"FAIL (H-3 TOCTOU): PR #{pr_num} live head SHA {live_head!r} != event HEAD_SHA {expected_head!r}"
+              )
           files = []
           page = 1
           while True:
@@ -145,7 +151,7 @@ jobs:
               --issue "${ISSUE_ARG}"
           fi
 
-          # 3. Fetch PR-changed *_test.go files strictly as untrusted data (never executed) and run G3 check-stubs
+          # 3. Fetch PR-changed *_test.go files strictly via Git Blobs API (handles >1 MB files; never executed) and run G3 check-stubs
           mkdir -p /tmp/pr_stubs_ro
           python3 - <<'PY'
           import base64, json, os, pathlib, sys, urllib.parse, urllib.request
@@ -162,16 +168,29 @@ jobs:
               name = entry.get("filename", "")
               if entry.get("status") == "removed" or not name.endswith("_test.go"):
                   continue
-              if ".." in name.split("/") or name.startswith("/"):
+              if ".." in name.split("/") or name.startswith("/") or "\\" in name:
                   sys.exit(f"FAIL: unsafe path in PR file list: {name}")
-              quoted = urllib.parse.quote(name, safe="/")
-              c_req = urllib.request.Request(
-                  f"https://api.github.com/repos/{head_repo}/contents/{quoted}?ref={head_sha}",
-                  headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-              )
-              with urllib.request.urlopen(c_req, timeout=30) as c_resp:
-                  payload = json.loads(c_resp.read().decode("utf-8"))
-              raw = base64.b64decode(payload.get("content", ""))
+              blob_sha = str(entry.get("sha") or "").strip()
+              if blob_sha:
+                  b_req = urllib.request.Request(
+                      f"https://api.github.com/repos/{head_repo}/git/blobs/{blob_sha}",
+                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                  )
+                  with urllib.request.urlopen(b_req, timeout=30) as b_resp:
+                      payload = json.loads(b_resp.read().decode("utf-8"))
+              else:
+                  quoted = urllib.parse.quote(name, safe="/")
+                  c_req = urllib.request.Request(
+                      f"https://api.github.com/repos/{head_repo}/contents/{quoted}?ref={head_sha}",
+                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                  )
+                  with urllib.request.urlopen(c_req, timeout=30) as c_resp:
+                      payload = json.loads(c_resp.read().decode("utf-8"))
+              encoded = payload.get("content") or ""
+              declared_size = int(payload.get("size") or 0)
+              if declared_size > 0 and not encoded.strip():
+                  sys.exit(f"FAIL (H-3): empty base64 payload for non-empty test file {name} (size={declared_size})")
+              raw = base64.b64decode(encoded)
               dest = out_dir / name
               dest.parent.mkdir(parents=True, exist_ok=True)
               dest.write_bytes(raw)

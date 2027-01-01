@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 import pathlib
+import posixpath
 import re
 import sys
 from typing import Any
@@ -246,11 +247,31 @@ def parse_relay_comment(body: str, actor_id: int, relay_bot_id: int) -> tuple[in
 
 
 def parse_relay_pr_owner(body: str, actor_id: int, relay_bot_id: int) -> tuple[int, str] | None:
-    """Resolve `Relay-Owner: <id> (<handle>)` PR header ONLY when opened by the trusted relay bot."""
+    """Resolve `Relay-Owner: <id> (<handle>)` PR header ONLY when opened by the trusted relay bot.
+
+    C-5 hardening: requires the header to appear inside the leading header block
+    (before the first blank line) and fails closed if more than one
+    `Relay-Owner:`/`Desk-Owner:` line exists anywhere in the PR body.
+    """
     if relay_bot_id <= 0 or actor_id != relay_bot_id:
         return None
     clean = re.sub(r"<!--.*?-->", "", (body or "").replace("\r\n", "\n"), flags=re.S)
-    m = _RELAY_OWNER_HEADER_RE.search(clean)
+    all_matches = list(_RELAY_OWNER_HEADER_RE.finditer(clean))
+    if len(all_matches) != 1:
+        return None
+    # Extract leading header block (strip leading blank lines, stop at first blank line).
+    header_lines: list[str] = []
+    started = False
+    for ln in clean.split("\n"):
+        if not started:
+            if not ln.strip():
+                continue
+            started = True
+        if not ln.strip():
+            break
+        header_lines.append(ln)
+    header_block = "\n".join(header_lines)
+    m = _RELAY_OWNER_HEADER_RE.search(header_block)
     if not m:
         return None
     relay_id = int(m.group(1))
@@ -379,6 +400,15 @@ def check_scope_against_paths(
         return not problems, problems, notes
 
     if parsed.kind == common.REVERT_KIND:
+        actor_login = str((pr.get("user") or {}).get("login") or "").strip().lower()
+        arbiter_bot_id_raw = (os.environ.get("ARBITER_BOT_USER_ID") or "").strip()
+        arbiter_bot_id = int(arbiter_bot_id_raw) if arbiter_bot_id_raw.isdigit() else 0
+        is_trusted_arbiter_bot = (
+            (arbiter_bot_id > 0 and actor_id == arbiter_bot_id)
+            or (arbiter_bot_id == 0 and actor_login in ("contribute-sh-arbiter[bot]", "contribute-sh-clerk[bot]"))
+        )
+        if privileged_ids and actor_id not in privileged_ids and not is_trusted_arbiter_bot:
+            problems.append("a revert pull request must come from the Emergency Stop Holder, Deputy, or Arbiter App")
         if state and parsed.number:
             prs_map = state.get("pull_requests") or {}
             target = prs_map.get(str(parsed.number))
@@ -452,15 +482,32 @@ def check_scope_against_paths(
     return not problems, problems, notes
 
 
+GITHUB_ACTIONS_APP_ID = 15368
+
+
 def normalize_check_runs(
     head_sha: str,
     raw_runs: list[dict[str, Any]],
     required_names: tuple[str, ...] = REQUIRED_CHECKS,
+    require_actions_app: bool = False,
+    allowed_app_ids: tuple[int, ...] = (GITHUB_ACTIONS_APP_ID,),
 ) -> dict[str, Any]:
-    """Build fail-closed GitHub check_runs payload with newest run per check & all 5 required checks."""
+    """Build fail-closed GitHub check_runs payload with newest run per check & all 5 required checks.
+
+    H-6 hardening: ignores check runs issued by non-GitHub-Actions apps (`app.id != 15368`),
+    and when `require_actions_app=True` also ignores runs lacking an explicit `app.id`.
+    """
+    allowed_apps = set(allowed_app_ids)
     newest_by_name: dict[str, dict[str, Any]] = {}
     for run in raw_runs:
         if not isinstance(run, dict):
+            continue
+        app_info = run.get("app")
+        if isinstance(app_info, dict):
+            app_id = int(app_info.get("id") or 0)
+            if app_id not in allowed_apps:
+                continue
+        elif require_actions_app:
             continue
         run_sha = str(run.get("head_sha") or head_sha).strip()
         if head_sha and run_sha and run_sha != head_sha:
@@ -489,13 +536,37 @@ def normalize_check_runs(
     }
 
 
-def extract_fresh_cases_for_pr(state: dict[str, Any], pr_number: int, out_dir: pathlib.Path) -> dict[str, Any]:
-    """Extract inline fresh_case payloads for PR #N into out_dir for sealed execution."""
+def is_safe_fresh_case_path(raw: str) -> str | None:
+    """Validate and normalize a reviewer-supplied `Fresh-Case-Path` strictly inside `tests/fresh/*.json`."""
+    s = (raw or "").strip()
+    if not s or "\x00" in s or "\\" in s or s.startswith("/"):
+        return None
+    parts = s.split("/")
+    if any(p == ".." for p in parts):
+        return None
+    norm = posixpath.normpath(s)
+    if norm.startswith("/") or norm.startswith("..") or "/../" in f"/{norm}/":
+        return None
+    if not norm.startswith("tests/fresh/") or not norm.endswith(".json"):
+        return None
+    if norm == "tests/fresh/.json":
+        return None
+    return norm
+
+
+def extract_fresh_cases_for_pr(
+    state: dict[str, Any],
+    pr_number: int,
+    out_dir: pathlib.Path,
+    objections_out_dir: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Extract inline fresh_case payloads and validated fresh_case_path refs for PR #N confirmations and open objections."""
     prs = state.get("pull_requests") or {}
     pr = prs.get(str(pr_number)) or {}
     out_dir.mkdir(parents=True, exist_ok=True)
     extracted: list[str] = []
     referenced_paths: list[str] = []
+    invalid_paths: list[str] = []
 
     for idx, conf in enumerate(pr.get("confirmations") or [], start=1):
         if conf.get("voided") or conf.get("voided_reason"):
@@ -509,13 +580,45 @@ def extract_fresh_cases_for_pr(state: dict[str, Any], pr_number: int, out_dir: p
             extracted.append(str(dest))
         fcp = str(conf.get("fresh_case_path") or "").strip()
         if fcp:
-            referenced_paths.append(fcp)
+            safe_rel = is_safe_fresh_case_path(fcp)
+            if safe_rel is None:
+                invalid_paths.append(fcp)
+            else:
+                referenced_paths.append(safe_rel)
+
+    obj_dir = objections_out_dir if objections_out_dir is not None else (out_dir / "_objections")
+    obj_extracted: list[str] = []
+    obj_referenced: list[str] = []
+    obj_invalid: list[str] = []
+    for idx, obj in enumerate(pr.get("objections") or [], start=1):
+        if str(obj.get("status") or "").lower() != "open" or obj.get("disputed"):
+            continue
+        fc = obj.get("fresh_case")
+        if isinstance(fc, dict) and fc:
+            obj_dir.mkdir(parents=True, exist_ok=True)
+            case_id = str(fc.get("id") or f"objection-{obj.get('comment_id', idx)}")
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", case_id).strip("_") or f"objection-{idx}"
+            dest = obj_dir / f"{safe_name}.json"
+            dest.write_text(json.dumps(fc, indent=2) + "\n", encoding="utf-8")
+            obj_extracted.append(str(dest))
+        fcp = str(obj.get("fresh_case_path") or "").strip()
+        if fcp:
+            safe_rel = is_safe_fresh_case_path(fcp)
+            if safe_rel is None:
+                obj_invalid.append(fcp)
+            else:
+                obj_referenced.append(safe_rel)
 
     return {
         "pr_number": pr_number,
         "extracted_files": extracted,
         "referenced_paths": referenced_paths,
-        "total_fresh": len(extracted) + len(referenced_paths),
+        "invalid_paths": invalid_paths,
+        "total_fresh": len(extracted) + len(referenced_paths) + len(invalid_paths),
+        "objection_extracted_files": obj_extracted,
+        "objection_referenced_paths": obj_referenced,
+        "objection_invalid_paths": obj_invalid,
+        "objection_total": len(obj_extracted) + len(obj_referenced) + len(obj_invalid),
     }
 
 
@@ -562,7 +665,7 @@ def convert_auto_registrations(
     earliest_activity_by_uid: dict[int, dt.datetime] | None = None,
     model_family_by_uid: dict[int, str] | None = None,
     min_age_days: int = MIN_ACCOUNT_AGE_DAYS,
-    auto_calibrate: bool = True,
+    auto_calibrate: bool = False,
     now_utc: dt.datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Auto-emit register_owner for unregistered >=90d GitHub User accounts (DCO rule-16)."""
@@ -749,7 +852,13 @@ def convert_github_pulls(
             }
             if repo_id > 0:
                 ev_open["github_repo_id"] = repo_id
-            if pr_kind == "revert" and (login.endswith("[bot]") or str(user.get("type") or "") == "Bot"):
+            arbiter_bot_id_raw = (os.environ.get("ARBITER_BOT_USER_ID") or "").strip()
+            arbiter_bot_id = int(arbiter_bot_id_raw) if arbiter_bot_id_raw.isdigit() else 0
+            is_exact_arbiter_bot = (
+                (arbiter_bot_id > 0 and uid == arbiter_bot_id)
+                or (arbiter_bot_id == 0 and login.lower() in ("contribute-sh-arbiter[bot]", "contribute-sh-clerk[bot]"))
+            )
+            if pr_kind == "revert" and is_exact_arbiter_bot:
                 ev_open["is_arbiter"] = True
             if pr_kind in ("shape", "build", "bug_fix") and parsed.number:
                 ev_open["issue_number"] = parsed.number
@@ -835,9 +944,11 @@ def build_checks_reported_event(
     checks_green: bool,
     created_at: str,
     changed_files: list[str] | None = None,
+    objection_fresh_cases_verified: bool = False,
 ) -> dict[str, Any]:
+    key_suffix = f"{int(bool(checks_green))}:obj={int(bool(objection_fresh_cases_verified))}" if objection_fresh_cases_verified else str(int(bool(checks_green)))
     ev: dict[str, Any] = {
-        "comment_id": deterministic_synth_id(SYNTH_CHECKS_BASE, f"{gh_pr_id}:{head_sha}:{int(bool(checks_green))}"),
+        "comment_id": deterministic_synth_id(SYNTH_CHECKS_BASE, f"{gh_pr_id}:{head_sha}:{key_suffix}"),
         "created_at": created_at,
         "type": "checks_reported",
         "is_arbiter": True,
@@ -847,6 +958,8 @@ def build_checks_reported_event(
     }
     if changed_files:
         ev["changed_files"] = sorted(set(changed_files))
+    if objection_fresh_cases_verified:
+        ev["objection_fresh_cases_verified"] = True
     return ev
 
 
@@ -925,7 +1038,7 @@ def sync_github_events(
     paths_cfg: common.Paths | None = None,
     repo_id: int = 0,
     min_age_days: int = MIN_ACCOUNT_AGE_DAYS,
-    auto_calibrate: bool = True,
+    auto_calibrate: bool = False,
     now_utc: dt.datetime | None = None,
     relay_bot_id: int | None = None,
 ) -> list[dict[str, Any]]:
@@ -1164,7 +1277,7 @@ def cmd_sync_github_events(args: argparse.Namespace) -> int:
         paths_cfg=paths_cfg,
         repo_id=args.repo_id,
         min_age_days=args.min_age_days,
-        auto_calibrate=not args.no_auto_calibrate,
+        auto_calibrate=bool(args.auto_calibrate) and not bool(args.no_auto_calibrate),
     )
     text = json.dumps(events, indent=2) + "\n"
     if args.out:
@@ -1197,7 +1310,12 @@ def cmd_prepare_checks(args: argparse.Namespace) -> int:
     if not isinstance(runs, list):
         sys.exit("ERROR: --check-runs must be a JSON list or object containing check_runs")
     req = tuple(r.strip() for r in args.required.split(",") if r.strip()) if args.required else REQUIRED_CHECKS
-    payload = normalize_check_runs(args.head_sha, runs, required_names=req)
+    payload = normalize_check_runs(
+        args.head_sha,
+        runs,
+        required_names=req,
+        require_actions_app=bool(getattr(args, "require_actions_app", False)),
+    )
     text = json.dumps(payload, indent=2) + "\n"
     if args.out:
         pathlib.Path(args.out).write_text(text, encoding="utf-8")
@@ -1244,7 +1362,8 @@ def cmd_evaluate_sealed_checks(args: argparse.Namespace) -> int:
 
 def cmd_extract_fresh(args: argparse.Namespace) -> int:
     state = json.loads(pathlib.Path(args.state).read_text(encoding="utf-8"))
-    info = extract_fresh_cases_for_pr(state, args.pr, pathlib.Path(args.out_dir))
+    obj_dir = pathlib.Path(args.objections_out_dir) if args.objections_out_dir else None
+    info = extract_fresh_cases_for_pr(state, args.pr, pathlib.Path(args.out_dir), objections_out_dir=obj_dir)
     print(json.dumps(info, indent=2))
     return 0
 
@@ -1282,6 +1401,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sync.add_argument("--paths", default="")
     p_sync.add_argument("--repo-id", type=int, default=0)
     p_sync.add_argument("--min-age-days", type=int, default=MIN_ACCOUNT_AGE_DAYS)
+    p_sync.add_argument("--auto-calibrate", action="store_true", help="Opt-in: auto-mark >=90d accounts calibrated (closed_test only)")
     p_sync.add_argument("--no-auto-calibrate", action="store_true")
     p_sync.add_argument("--out", default="")
     p_sync.set_defaults(func=cmd_sync_github_events)
@@ -1298,6 +1418,7 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--head-sha", required=True)
     p_chk.add_argument("--check-runs", required=True)
     p_chk.add_argument("--required", default=",".join(REQUIRED_CHECKS))
+    p_chk.add_argument("--require-actions-app", action="store_true", help="Strictly require app.id == 15368 (GitHub Actions)")
     p_chk.add_argument("--out", default="")
     p_chk.set_defaults(func=cmd_prepare_checks)
 
@@ -1314,6 +1435,7 @@ def main(argv: list[str] | None = None) -> int:
     p_fresh.add_argument("--state", required=True)
     p_fresh.add_argument("--pr", type=int, required=True)
     p_fresh.add_argument("--out-dir", required=True)
+    p_fresh.add_argument("--objections-out-dir", default="")
     p_fresh.set_defaults(func=cmd_extract_fresh)
 
     p_rev = sub.add_parser("resolve-reverted-pr")
