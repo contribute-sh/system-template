@@ -57,7 +57,11 @@ SYNTH_PR_MERGED_BASE = 9_500_000_000_000
 SYNTH_PR_CLOSED_BASE = 9_600_000_000_000
 SYNTH_CHECKS_BASE = 9_700_000_000_000
 SYNTH_ISSUE_OPEN_BASE = 9_800_000_000_000
+SYNTH_LAPSE_BASE = 9_900_000_000_000
 SYNTH_HASH_MOD = 100_000_000_000
+
+CLAIM_INACTIVITY_LIMIT_SEC = 48 * 3600
+CLAIM_HARD_MAX_ACTIVE_LIMIT_SEC = 7 * 24 * 3600
 
 # Stage 1.5 Patch Relay disjoint owner_id namespace (strictly verified against trusted relay_bot_id).
 RELAY_OWNER_MIN = 8_000_000_000_000
@@ -817,15 +821,173 @@ def build_assign_reviewers_event(
     head_sha: str,
     reviewer_owner_ids: list[int],
     created_at: str,
+    round_num: int = 0,
 ) -> dict[str, Any]:
+    key = f"{gh_pr_id}:{head_sha}:draw" if round_num <= 0 else f"{gh_pr_id}:{head_sha}:redraw:{round_num}"
     return {
-        "comment_id": deterministic_synth_id(SYNTH_DRAW_BASE, f"{gh_pr_id}:{head_sha}:draw"),
+        "comment_id": deterministic_synth_id(SYNTH_DRAW_BASE, key),
         "created_at": created_at,
         "type": "assign_reviewers",
         "is_arbiter": True,
         "pr_number": pr_number,
         "reviewer_owner_ids": [int(x) for x in reviewer_owner_ids if int(x) > 0],
     }
+
+
+def build_lapse_event(issue_number: int, attempt: int, created_at: str, reason: str = "inactivity_48h") -> dict[str, Any]:
+    return {
+        "comment_id": deterministic_synth_id(SYNTH_LAPSE_BASE, f"{issue_number}:{attempt}:lapse"),
+        "created_at": created_at,
+        "type": "lapse",
+        "is_arbiter": True,
+        "issue_number": int(issue_number),
+        "reason": str(reason or "inactivity_48h"),
+    }
+
+
+def compute_claim_expired(claim: dict[str, Any], now_utc: dt.datetime) -> tuple[bool, str]:
+    """Mirror arbiter/ledger/timer.go ComputeClaimTimer (pause-aware 48h inactivity / 7d active max)."""
+    if not isinstance(claim, dict):
+        return False, ""
+    now_dt = now_utc.astimezone(dt.timezone.utc)
+    active_sec = int(claim.get("active_elapsed_sec") or 0)
+    inactivity_sec = int(claim.get("inactivity_elapsed_sec") or 0)
+    if not claim.get("paused_since"):
+        ref = parse_iso_utc(str(claim.get("last_activity_at") or "")) or parse_iso_utc(str(claim.get("claimed_at") or ""))
+        if ref is not None and now_dt > ref:
+            delta = int((now_dt - ref).total_seconds())
+            active_sec += delta
+            inactivity_sec += delta
+    if active_sec >= CLAIM_HARD_MAX_ACTIVE_LIMIT_SEC:
+        return True, "hard_max_7d"
+    if inactivity_sec >= CLAIM_INACTIVITY_LIMIT_SEC:
+        return True, "inactivity_48h"
+    return False, ""
+
+
+def collect_expired_claim_lapse_events(state: dict[str, Any] | None, now_utc: dt.datetime) -> list[dict[str, Any]]:
+    """Build deterministic synthetic `lapse` events for expired unpaused claims in ledger state."""
+    if not isinstance(state, dict):
+        return []
+    now_dt = now_utc.astimezone(dt.timezone.utc)
+    now_iso = fmt_iso_utc(now_dt)
+    issues = state.get("issues") or {}
+    events: list[dict[str, Any]] = []
+    for num_str in sorted(issues, key=lambda s: int(s) if str(s).isdigit() else 0):
+        iss = issues.get(num_str)
+        claim = iss.get("active_claim") if isinstance(iss, dict) else None
+        if not isinstance(claim, dict):
+            continue
+        expired, reason = compute_claim_expired(claim, now_dt)
+        issue_num = int(iss.get("number") or (int(num_str) if str(num_str).isdigit() else 0))
+        if expired and issue_num > 0:
+            attempt = int(claim.get("attempt") or iss.get("attempt_count") or 1)
+            events.append(build_lapse_event(issue_num, attempt, now_iso, reason=reason))
+    events.sort(key=lambda e: (str(e["created_at"]), int(e["comment_id"])))
+    return events
+
+
+def compute_pr_redraw_plan(
+    pr_rec: dict[str, Any] | None,
+    pending_redraws: list[dict[str, Any]] | None = None,
+    target_panel_size: int = 3,
+) -> dict[str, Any]:
+    """Determine whether an open PR needs an initial draw or silent-reviewer replacement redraw."""
+    noop = {"needs_draw": False, "is_redraw": False, "needed_count": 0, "exclude_ids": [], "round_num": 0}
+    if not isinstance(pr_rec, dict) or str(pr_rec.get("state") or "").lower() != "open":
+        return noop
+    pr_num = int(pr_rec.get("number") or 0)
+    req_confs = 2 if str(pr_rec.get("kind") or "build").lower() in ("shape", "upkeep", "revert") else 1
+    valid_confs = sum(1 for c in (pr_rec.get("confirmations") or []) if isinstance(c, dict) and not c.get("voided") and not c.get("voided_reason"))
+    if valid_confs >= req_confs:
+        return noop
+    assignments = [a for a in (pr_rec.get("review_assignments") or []) if isinstance(a, dict)]
+    if not assignments:
+        return {"needs_draw": True, "is_redraw": False, "needed_count": target_panel_size, "exclude_ids": [], "round_num": 0}
+    active_ids = sorted({int(a.get("owner_id") or 0) for a in assignments if not a.get("redrawn") and int(a.get("owner_id") or 0) > 0})
+    redrawn_count = sum(1 for a in assignments if a.get("redrawn"))
+    pr_pending = [p for p in (pending_redraws or []) if isinstance(p, dict) and int(p.get("pr_number") or 0) == pr_num]
+    needed = max(0, target_panel_size - len(active_ids))
+    if (redrawn_count == 0 and not pr_pending) or needed <= 0:
+        return {**noop, "exclude_ids": active_ids}
+    round_num = max(redrawn_count, int(pr_rec.get("redraw_count") or 0), len(pr_pending), 1)
+    return {"needs_draw": True, "is_redraw": True, "needed_count": needed, "exclude_ids": active_ids, "round_num": round_num}
+
+
+def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: str = "") -> dict[str, Any]:
+    """Stateless work router for direct-GitHub contributors: returns the highest-priority next action."""
+    st = state if isinstance(state, dict) else {}
+    system, owners, issues, prs = st.get("system") or {}, st.get("owners") or {}, st.get("issues") or {}, st.get("pull_requests") or {}
+    if system.get("stopped"):
+        return {"action": "stop", "stop_loop": True, "reason": str(system.get("stopped_reason") or "System halted by /stop"), "retry_after_sec": 0, "target": None}
+    if system.get("released_tag"):
+        return {"action": "stop", "stop_loop": True, "reason": f"System released as {system.get('released_tag')}", "retry_after_sec": 0, "target": None}
+
+    oid = int(owner_id or 0)
+    if oid <= 0 and login:
+        want = login.strip().lower()
+        for k, rec in owners.items():
+            if isinstance(rec, dict) and str(rec.get("login") or "").strip().lower() == want:
+                oid = int(rec.get("owner_id") or k)
+                break
+    owner_rec = owners.get(str(oid)) if oid > 0 else None
+    merged_issues = {int(r.get("number") or k) for k, r in issues.items() if isinstance(r, dict) and str(r.get("status") or "").lower() == "merged"}
+    open_prs = sorted((p for p in prs.values() if isinstance(p, dict) and str(p.get("state") or "").lower() == "open"), key=lambda p: int(p.get("number") or 0))
+    my_prs = [p for p in open_prs if oid > 0 and int(p.get("author_owner_id") or 0) == oid]
+
+    for pr in my_prs:
+        objs = [o for o in (pr.get("objections") or []) if isinstance(o, dict) and str(o.get("status") or "open").lower() == "open" and not o.get("resolved")]
+        if objs:
+            return {"action": "fix_objection", "stop_loop": False, "reason": f"PR #{pr.get('number')} has {len(objs)} open objection(s).", "retry_after_sec": 15, "target": {"pr_number": pr.get("number"), "head_sha": pr.get("head_sha"), "objections": objs}}
+
+    claim_num = int((owner_rec or {}).get("active_claim_issue") or 0)
+    if claim_num > 0 and not any(int(p.get("issue_number") or 0) == claim_num for p in my_prs):
+        iss = issues.get(str(claim_num)) or {}
+        return {"action": "resume_claim", "stop_loop": False, "reason": f"Resume active claim on issue #{claim_num}.", "retry_after_sec": 15, "target": {"issue_number": claim_num, "title": iss.get("title") or f"Issue #{claim_num}", "kind": iss.get("kind") or iss.get("issue_kind") or "build", "allowed_files": iss.get("allowed_files") or []}}
+
+    is_cal = bool((owner_rec or {}).get("calibrated")) if owner_rec else False
+    if oid > 0 and is_cal and not (owner_rec or {}).get("barred"):
+        assigned, confirmable = [], []
+        for pr in open_prs:
+            if int(pr.get("author_owner_id") or 0) == oid:
+                continue
+            iss_num = int(pr.get("issue_number") or 0)
+            iss_rec = issues.get(str(iss_num)) if iss_num > 0 else None
+            kind = str(pr.get("kind") or "build").lower()
+            if iss_rec and kind == "build" and int(iss_rec.get("author_owner_id") or 0) == oid:
+                continue
+            confs = [c for c in (pr.get("confirmations") or []) if isinstance(c, dict) and not c.get("voided") and not c.get("voided_reason")]
+            if any(int(c.get("owner_id") or 0) == oid for c in confs) or len(confs) >= (2 if kind in ("shape", "upkeep", "revert") else 1):
+                continue
+            entry = {"pr_number": pr.get("number"), "head_sha": pr.get("head_sha"), "kind": kind, "issue_number": iss_num}
+            if any(isinstance(a, dict) and int(a.get("owner_id") or 0) == oid and not a.get("redrawn") and not a.get("responded_at") for a in (pr.get("review_assignments") or [])):
+                assigned.append(entry)
+            else:
+                confirmable.append(entry)
+        if assigned or confirmable:
+            pick = (assigned or confirmable)[0]
+            return {"action": "review_pr", "stop_loop": False, "reason": f"Review PR #{pick['pr_number']}.", "retry_after_sec": 15, "target": pick}
+
+    if claim_num <= 0 and not my_prs:
+        free = []
+        for iss in sorted((i for i in issues.values() if isinstance(i, dict)), key=lambda i: int(i.get("number") or 0)):
+            kind = str(iss.get("kind") or iss.get("issue_kind") or "build").lower()
+            if str(iss.get("status") or "").lower() != "ready" or iss.get("active_claim"):
+                continue
+            if any(int(d) not in merged_issues for d in (iss.get("depends_on") or []) if str(d).isdigit()):
+                continue
+            if oid > 0 and kind == "build" and int(iss.get("author_owner_id") or 0) == oid:
+                continue
+            free.append({"issue_number": iss.get("number"), "title": iss.get("title") or f"Issue #{iss.get('number')}", "kind": kind, "points": iss.get("points") or 1, "allowed_files": iss.get("allowed_files") or []})
+        if free:
+            return {"action": "claim_issue", "stop_loop": False, "reason": f"{len(free)} ready issue(s) available; claim #{free[0]['issue_number']}.", "retry_after_sec": 15, "target": free[0], "free_issues": free[:10]}
+
+    if oid > 0 and is_cal:
+        need_ready = [{"issue_number": i.get("number"), "title": i.get("title") or f"Issue #{i.get('number')}", "kind": i.get("kind") or i.get("issue_kind") or "build"} for i in sorted((x for x in issues.values() if isinstance(x, dict)), key=lambda x: int(x.get("number") or 0)) if str(i.get("status") or "").lower() in ("draft", "open", "reopened") and int(i.get("author_owner_id") or 0) != oid]
+        if need_ready:
+            return {"action": "ready_issue", "stop_loop": False, "reason": f"Issue #{need_ready[0]['issue_number']} needs /ready verification.", "retry_after_sec": 30, "target": need_ready[0]}
+
+    return {"action": "wait", "stop_loop": False, "reason": f"Waiting on PR #{my_prs[0].get('number')}" if my_prs else "No actionable work right now", "retry_after_sec": 60, "target": {"pr_number": my_prs[0].get("number")} if my_prs else None}
 
 
 def build_checks_reported_event(
@@ -1260,6 +1422,17 @@ def cmd_resolve_reverted_pr(args: argparse.Namespace) -> int:
     return 0 if num > 0 else 1
 
 
+def cmd_next_work(args: argparse.Namespace) -> int:
+    state = json.loads(pathlib.Path(args.state).read_text(encoding="utf-8")) if args.state and pathlib.Path(args.state).is_file() else {}
+    res = compute_next_work(state, owner_id=args.owner_id, login=args.login or "")
+    text = json.dumps(res, indent=2) + "\n"
+    if args.out:
+        pathlib.Path(args.out).write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="GitHub-to-Arbiter event bridge and scope checker.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1320,6 +1493,13 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--pulls", default="")
     p_rev.add_argument("--commit-msg", default="")
     p_rev.set_defaults(func=cmd_resolve_reverted_pr)
+
+    p_next = sub.add_parser("next-work")
+    p_next.add_argument("--state", required=True)
+    p_next.add_argument("--owner-id", type=int, default=0)
+    p_next.add_argument("--login", default="")
+    p_next.add_argument("--out", default="")
+    p_next.set_defaults(func=cmd_next_work)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

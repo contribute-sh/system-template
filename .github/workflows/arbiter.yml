@@ -215,16 +215,22 @@ jobs:
             --repo-id "${REPO_ID:-0}" \
             --out /tmp/arbiter_events.json
 
+          NOW_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          export NOW_UTC
+
           "${ARBITER_BIN}" reduce \
             --ledger _ledger/ledger.ndjson \
             --events /tmp/arbiter_events.json \
             --out-ledger _ledger/ledger.ndjson \
             --out-state _ledger/state.json \
-            --redraw-hours 6
+            --redraw-hours 6 \
+            --now "${NOW_UTC}"
 
-          # 2. For each open PR: draw 3 multi-family reviewers (+ idempotent PR comment), build prose-stripped bundle,
-          #    normalize real GitHub check runs (all 5 required checks), record checks_reported, execute reviewer fresh
-          #    cases via sealed runner, evaluate `arbiter can-merge`, publish `arbiter/ready`, and auto-merge via Arbiter App token (#7)
+          # 2. Auto-lapse expired claims (48h inactivity / 7d active max), then for each open PR:
+          #    draw 3 multi-family reviewers (and replace silent >6h reviewers automatically),
+          #    build prose-stripped bundle, normalize real GitHub check runs (all 5 required checks),
+          #    record checks_reported, execute reviewer fresh cases via sealed runner,
+          #    evaluate `arbiter can-merge`, publish `arbiter/ready`, and auto-merge via Arbiter App token (#7)
           python3 - <<'PY'
           import datetime as dt, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, urllib.request
 
@@ -237,6 +243,8 @@ jobs:
           automerge = os.environ["ARBITER_AUTOMERGE"].lower() == "true"
           sealed_script = os.environ["RUN_SEALED_CASES"]
           sealed_go_pkg = os.environ.get("SEALED_GO_PKG", "").strip()
+          now_iso = os.environ.get("NOW_UTC") or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          now_dt = bridge.parse_iso_utc(now_iso) or dt.datetime.now(dt.timezone.utc)
           pulled_image = False
 
           def ensure_pinned_image_pulled():
@@ -285,13 +293,29 @@ jobs:
                       "--out-ledger", "_ledger/ledger.ndjson",
                       "--out-state", "_ledger/state.json",
                       "--redraw-hours", "6",
+                      "--now", now_iso,
                   ],
                   check=True,
               )
 
+          # 2a. Auto-lapse expired claims (48h unpaused inactivity / 7d active max)
+          initial_state = json.loads(pathlib.Path("_ledger/state.json").read_text(encoding="utf-8"))
+          lapse_events = bridge.collect_expired_claim_lapse_events(initial_state, now_dt)
+          if lapse_events:
+              reduce_followup(lapse_events)
+              for lev in lapse_events:
+                  iss_num = int(lev["issue_number"])
+                  att = int(((initial_state.get("issues") or {}).get(str(iss_num)) or {}).get("active_claim", {}).get("attempt") or 1)
+                  marker = f"<!-- arbiter-lapse:issue={iss_num}:attempt={att} -->"
+                  try:
+                      if not any(marker in str(c.get("body") or "") for c in gh("GET", f"repos/{repo}/issues/{iss_num}/comments?per_page=100")):
+                          gh("POST", f"repos/{repo}/issues/{iss_num}/comments", {"body": f"[arbiter] Claim attempt #{att} on issue #{iss_num} lapsed automatically (`{lev.get('reason') or 'inactivity_48h'}`). Issue is free to claim.\n{marker}\n"})
+                  except Exception as exc:
+                      print(f"[arbiter] Warning: failed to post lapse comment on issue #{iss_num}: {exc}")
+              print(f"[arbiter] Auto-lapsed {len(lapse_events)} expired claim(s)")
+
           pulls = json.loads(pathlib.Path("/tmp/raw_gh_prs.json").read_text(encoding="utf-8"))
           pr_files_map = json.loads(pathlib.Path("/tmp/raw_gh_pr_files.json").read_text(encoding="utf-8"))
-          now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           followup_events = []
 
           for pr in pulls:
@@ -348,27 +372,32 @@ jobs:
               # Fetch PR head git object for merge-tree & bundle verification (never executed on host!)
               subprocess.run(["git", "-C", "repo", "fetch", "--no-tags", "origin", f"pull/{num}/head"], check=False)
 
-              # Draw 3 reviewers across >= 2 model families (G2) and record/announce assignment idempotently
-              seed = hashlib.sha256(f"{repo}:{num}:{head_sha}".encode("utf-8")).hexdigest()
+              # Draw 3 reviewers across >= 2 model families (G2) and replace silent >6h reviewers automatically
+              draw_plan = bridge.compute_pr_redraw_plan(pr_rec, pending_redraws=(state.get("system") or {}).get("pending_redraws") or [])
+              round_num = int(draw_plan["round_num"])
+              seed_str = f"{repo}:{num}:{head_sha}" if not draw_plan["is_redraw"] else f"{repo}:{num}:{head_sha}:redraw:{round_num}"
+              seed = hashlib.sha256(seed_str.encode("utf-8")).hexdigest()
               draw_path = pathlib.Path(f"/tmp/draw-{num}.json")
               if draw_path.exists():
                   draw_path.unlink()
-              subprocess.run(
-                  [
-                      arbiter_bin, "draw",
-                      "--state", "_ledger/state.json",
-                      "--pr", num,
-                      "--seed", seed,
-                      "--count", "3",
-                      "--min-families", "2",
-                      "--out", str(draw_path),
-                  ],
-                  check=False,
-              )
-              if pr_rec is not None and draw_path.is_file():
+              draw_cmd = [
+                  arbiter_bin, "draw",
+                  "--state", "_ledger/state.json",
+                  "--pr", num,
+                  "--seed", seed,
+                  "--count", str(max(1, draw_plan["needed_count"])),
+                  "--min-families", "2" if not draw_plan["is_redraw"] else "1",
+                  "--now", now_iso,
+                  "--out", str(draw_path),
+              ]
+              if draw_plan["exclude_ids"]:
+                  draw_cmd.extend(["--exclude", ",".join(str(x) for x in draw_plan["exclude_ids"])])
+              if draw_plan["needs_draw"]:
+                  subprocess.run(draw_cmd, check=False)
+              if pr_rec is not None and draw_plan["needs_draw"] and draw_path.is_file():
                   draw_res = json.loads(draw_path.read_text(encoding="utf-8"))
                   reviewers = draw_res.get("reviewers") or []
-                  if reviewers and not (pr_rec.get("review_assignments") or []):
+                  if reviewers:
                       followup_events.append(
                           bridge.build_assign_reviewers_event(
                               pr_number=pr_int,
@@ -376,16 +405,18 @@ jobs:
                               head_sha=head_sha,
                               reviewer_owner_ids=[int(r["owner_id"]) for r in reviewers],
                               created_at=now_iso,
+                              round_num=round_num,
                           )
                       )
-                      marker = f"<!-- arbiter-draw:pr={num}:sha={head_sha[:12]} -->"
-                      legacy_marker = f"<!-- clerk-draw:pr={num}:sha={head_sha[:12]} -->"
+                      marker = f"<!-- arbiter-redraw:pr={num}:sha={head_sha[:12]}:r={round_num} -->" if draw_plan["is_redraw"] else f"<!-- arbiter-draw:pr={num}:sha={head_sha[:12]} -->"
+                      legacy_marker = marker if draw_plan["is_redraw"] else f"<!-- clerk-draw:pr={num}:sha={head_sha[:12]} -->"
                       existing_comments = gh("GET", f"repos/{repo}/issues/{num}/comments?per_page=100")
                       if not any((marker in str(c.get("body") or "") or legacy_marker in str(c.get("body") or "")) for c in existing_comments):
                           rlist = ", ".join(f"`{r['login']}` ({r['model_family']})" for r in reviewers)
                           req_confs = 2 if str(pr_rec.get("kind") or "") in ("shape", "upkeep") else 1
+                          verb = f"Redrew replacement reviewer(s) (round {round_num})" if draw_plan["is_redraw"] else "Drawn reviewers"
                           comment_body = (
-                              f"[arbiter] Drawn reviewers for PR #{num} at `{head_sha[:12]}` "
+                              f"[arbiter] {verb} for PR #{num} at `{head_sha[:12]}` "
                               f"(needs {req_confs} confirmation(s), multi-family={draw_res.get('multi_family_satisfied')}): "
                               f"{rlist}\n\n"
                               f"Review strictly from the prose-stripped diff and clause spec inside `check-runner`, "
