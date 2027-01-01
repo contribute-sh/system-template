@@ -3,7 +3,7 @@ name: Arbiter
 # Automated 6-primitive Arbiter workflow (replaces manual visit.py):
 # - Serialized via `concurrency: { group: arbiter-ledger, cancel-in-progress: false }` so bursts never drop commands.
 # - NEVER triggers on `pull_request_target` and NEVER executes untrusted PR code on the host (only trusted `main` + `ledger`).
-# - Checks out pinned `contribute-sh/arbiter@v1.1.1` and `contribute-sh/check-runner@v1.0.2` natively in Actions.
+# - Checks out pinned `contribute-sh/arbiter@v1.1.2` and `contribute-sh/check-runner@v1.0.2` natively in Actions.
 # - Converts GitHub REST comments to canonical Arbiter Event JSON via `tools/gh_events_to_arbiter.py`,
 #   runs `arbiter reduce` atomically (#6), draws 3 multi-family reviewers (`arbiter draw`, G2),
 #   builds prose-stripped review bundles (`arbiter bundle`, strip_prose=True + Tests=2, G1),
@@ -67,11 +67,11 @@ jobs:
           token: ${{ steps.arbiter-app-token.outputs.token }}
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/arbiter@v1.1.1
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/arbiter
-          ref: v1.1.1
+          ref: v1.1.2
           path: _arbiter
           persist-credentials: false
 
@@ -355,10 +355,16 @@ jobs:
                   raw = resp.read().decode("utf-8")
                   return json.loads(raw) if raw.strip() else {}
 
+          followup_journal_path = pathlib.Path("/tmp/arbiter_followup_journal.json")
+          followup_journal = []
+          followup_journal_path.unlink(missing_ok=True)
+
           def reduce_followup(events):
               if not events:
                   return
-              ev_path = pathlib.Path("/tmp/arbiter_followup_events.json")
+              followup_journal.extend(events)
+              followup_journal_path.write_text(json.dumps(followup_journal, indent=2) + "\n", encoding="utf-8")
+              ev_path = pathlib.Path("/tmp/arbiter_followup_batch.json")
               ev_path.write_text(json.dumps(events, indent=2) + "\n", encoding="utf-8")
               subprocess.run(
                   [
@@ -708,10 +714,10 @@ jobs:
                   --out-ledger ledger.ndjson \
                   --out-state state.json \
                   --redraw-hours 6
-                if [ -f /tmp/arbiter_followup_events.json ]; then
+                if [ -f /tmp/arbiter_followup_journal.json ]; then
                   "${ARBITER_BIN_ABS}" reduce \
                     --ledger ledger.ndjson \
-                    --events /tmp/arbiter_followup_events.json \
+                    --events /tmp/arbiter_followup_journal.json \
                     --out-ledger ledger.ndjson \
                     --out-state state.json \
                     --redraw-hours 6
@@ -820,7 +826,8 @@ jobs:
 
             if [ ! -f /tmp/red_main.json ] && [ -f _ledger/trials.json ]; then
               # C-1: Never execute repository binaries on the host runner while ARBITER_TOKEN is in memory.
-              # Capture `--version` strictly inside the pinned, networkless, read-only check-runner@sha256 container.
+              # Capture `--version` strictly inside the pinned, networkless, read-only check-runner@sha256 container,
+              # with an executable `/build` tmpfs (GOTMPDIR=/build, TMPDIR=/build) so `go run` / compiled probes work offline.
               IMAGE_REF="$(awk -F= '/^(IMAGE_REF|CHECK_RUNNER_IMAGE|IMAGE)=/{print $2; exit}' repo/check-runner.lock | tr -d "\"'[:space:]")"
               BIN_VER_OUT=""
               if [ -n "${IMAGE_REF}" ]; then
@@ -836,11 +843,18 @@ jobs:
                   --cpus=1 \
                   --tmpfs /tmp:rw,noexec,nosuid,size=128m \
                   --tmpfs /scratch:rw,noexec,nosuid,size=64m \
+                  --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
                   --user 10001:10001 \
+                  -e HOME=/scratch \
+                  -e GOCACHE=/build/gocache \
+                  -e GOTMPDIR=/build \
+                  -e TMPDIR=/build \
+                  -e GOPROXY=off \
+                  -e CGO_ENABLED=0 \
                   -v "$(pwd)/repo:/workspace:ro" \
                   -w /workspace \
                   "${IMAGE_REF}" \
-                  -c 'python3 -c "import json, os, pathlib, subprocess, sys; cfg = pathlib.Path(\"/workspace/harness/config.json\"); cmd = json.loads(cfg.read_text()).get(\"command\") if cfg.is_file() else None; cmd = [str(c) for c in cmd] if cmd else [str(p) for p in sorted(pathlib.Path(\"/workspace/bin\").glob(\"*\")) if p.is_file() and os.access(p, os.X_OK)][:1]; sys.exit(1) if not cmd else sys.stdout.write(subprocess.check_output(cmd + [\"--version\"], cwd=\"/workspace\", text=True, timeout=10))"' 2>/dev/null || true)"
+                  -c 'python3 -c "import json, os, pathlib, subprocess, sys; cfg = pathlib.Path(\"/workspace/harness/config.json\"); cmd = json.loads(cfg.read_text()).get(\"command\") if cfg.is_file() else None; cmd = [str(c) for c in cmd] if cmd else [str(p) for p in sorted(pathlib.Path(\"/workspace/bin\").glob(\"*\")) if p.is_file() and os.access(p, os.X_OK)][:1]; sys.exit(1) if not cmd else sys.stdout.write(subprocess.check_output(cmd + [\"--version\"], cwd=\"/workspace\", text=True, timeout=30))"' 2>/dev/null || true)"
               fi
               if "${ARBITER_BIN}" check-release \
                 --repo repo \
