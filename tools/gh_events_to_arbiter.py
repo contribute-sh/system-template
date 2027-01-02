@@ -1073,7 +1073,7 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
 
     claim_num = int((owner_rec or {}).get("active_claim_issue") or 0)
     claim_iss = issues.get(str(claim_num)) or {} if claim_num > 0 else {}
-    if claim_num > 0 and not any(int(p.get("issue_number") or 0) == claim_num for p in my_prs) and not (claim_iss.get("ready_mark") or {}).get("revoked"):
+    if claim_num > 0 and not live_by_num and not any(int(p.get("issue_number") or 0) == claim_num for p in my_prs) and not (claim_iss.get("ready_mark") or {}).get("revoked"):
         return {"action": "resume_claim", "stop_loop": False, "reason": f"Resume active claim on issue #{claim_num}.", "retry_after_sec": 15, "target": {"issue_number": claim_num, "title": claim_iss.get("title") or f"Issue #{claim_num}", "kind": claim_iss.get("kind") or claim_iss.get("issue_kind") or "build", "allowed_files": claim_iss.get("allowed_files") or []}}
 
     is_cal = bool((owner_rec or {}).get("calibrated") or (owner_rec or {}).get("is_confirmer")) if owner_rec else False
@@ -1109,7 +1109,7 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
             return {"action": "review_pr", "stop_loop": False, "reason": f"Review PR #{pick['pr_number']}.", "retry_after_sec": 15, "target": pick}
 
     duty_bal = int(((owner_rec or {}).get("review_duty") or {}).get("balance") or 0)
-    if claim_num <= 0 and not my_prs and not owner_blocked:
+    if claim_num <= 0 and not my_prs and not live_by_num and not owner_blocked:
         free, clause_authors = [], st.get("clause_test_authors") or {}
         for iss in sorted((i for i in issues.values() if isinstance(i, dict)), key=lambda i: int(i.get("number") or 0)):
             kind = str(iss.get("kind") or iss.get("issue_kind") or "build").lower()
@@ -1129,8 +1129,9 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
         if need_ready:
             return {"action": "ready_issue", "stop_loop": False, "reason": f"Issue #{need_ready[0]['issue_number']} needs /ready verification.", "retry_after_sec": 30, "target": need_ready[0]}
 
-    wait_reason = f"Owner barred/locked until {(owner_rec or {}).get('locked_until') or 'lifted'}" if owner_blocked else (f"Waiting on PR #{my_prs[0].get('number')}" if my_prs else "No actionable work right now")
-    return {"action": "wait", "stop_loop": False, "reason": wait_reason, "retry_after_sec": 300 if owner_blocked else 60, "target": {"pr_number": my_prs[0].get("number")} if my_prs else None}
+    wait_pr = my_prs[0].get("number") if my_prs else (sorted(live_by_num)[0] if live_by_num else None)
+    wait_reason = f"Owner barred/locked until {(owner_rec or {}).get('locked_until') or 'lifted'}" if owner_blocked else (f"Waiting on PR #{wait_pr}" if wait_pr else "No actionable work right now")
+    return {"action": "wait", "stop_loop": False, "reason": wait_reason, "retry_after_sec": 300 if owner_blocked else 60, "target": {"pr_number": wait_pr} if wait_pr else None}
 
 
 def build_checks_reported_event(

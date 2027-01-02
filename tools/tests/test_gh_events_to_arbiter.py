@@ -866,6 +866,8 @@ class TestGhEventsToArbiter(unittest.TestCase):
         self.assertEqual(bridge.compute_next_work(unass, owner_id=201)["action"], "review_pr")
         bf = json.loads(json.dumps(free)); bf["issues"]["2"] = {"number": 2, "title": "Bug", "kind": "bug_fix", "status": "ready", "author_owner_id": 202}
         self.assertEqual((bridge.compute_next_work(bf, owner_id=201)["action"], bridge.compute_next_work(bf, owner_id=201)["target"]["issue_number"]), ("claim_issue", 5))
+        lag = json.loads(json.dumps(no_pr)); lag["pull_requests"] = {}; lag["issues"].pop("6"); live_pr = [{"number": 25, "headRefOid": "xyz", "statusCheckRollup": []}]
+        self.assertEqual((bridge.compute_next_work(lag, owner_id=201, pr_checks=live_pr)["action"], bridge.compute_next_work(lag, owner_id=201, pr_checks=live_pr)["target"]["pr_number"], bridge.compute_next_work(bf, owner_id=201, pr_checks=live_pr)["action"]), ("wait", 25, "ready_issue"))
 
     def test_security_phase0_relay_owner_header_injection_rejected(self) -> None:
         relay_id = 272759852
