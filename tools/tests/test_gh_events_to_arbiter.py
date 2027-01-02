@@ -852,6 +852,8 @@ class TestGhEventsToArbiter(unittest.TestCase):
         lk = json.loads(json.dumps(free)); lk["owners"]["201"]["locked_until"] = "2027-01-10T00:00:00Z"
         self.assertEqual(bridge.compute_next_work(lk, owner_id=201, now_utc=bridge.dt.datetime(2027, 1, 1, tzinfo=bridge.dt.timezone.utc))["action"], "wait")
         self.assertEqual(bridge.compute_next_work(lk, owner_id=201, now_utc=bridge.dt.datetime(2027, 1, 11, tzinfo=bridge.dt.timezone.utc))["action"], "claim_issue")
+        rev = json.loads(json.dumps(no_pr)); rev["pull_requests"] = {}; rev["issues"].pop("6"); rev["issues"]["4"]["ready_mark"] = {"revoked": True}
+        self.assertEqual((bridge.compute_next_work(rev, owner_id=201)["action"], bridge.compute_next_work(rev, owner_id=201)["target"]["issue_number"]), ("ready_issue", 4))
 
 
 if __name__ == "__main__":

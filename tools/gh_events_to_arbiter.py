@@ -962,9 +962,9 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
             return {"action": "rebase_pr", "stop_loop": False, "reason": f"PR #{num} is {mstate.lower()} against main; rebase and push.", "retry_after_sec": 15, "target": {"pr_number": num, "head_sha": head, "merge_state": mstate.lower()}}
 
     claim_num = int((owner_rec or {}).get("active_claim_issue") or 0)
-    if claim_num > 0 and not any(int(p.get("issue_number") or 0) == claim_num for p in my_prs):
-        iss = issues.get(str(claim_num)) or {}
-        return {"action": "resume_claim", "stop_loop": False, "reason": f"Resume active claim on issue #{claim_num}.", "retry_after_sec": 15, "target": {"issue_number": claim_num, "title": iss.get("title") or f"Issue #{claim_num}", "kind": iss.get("kind") or iss.get("issue_kind") or "build", "allowed_files": iss.get("allowed_files") or []}}
+    claim_iss = issues.get(str(claim_num)) or {} if claim_num > 0 else {}
+    if claim_num > 0 and not any(int(p.get("issue_number") or 0) == claim_num for p in my_prs) and not (claim_iss.get("ready_mark") or {}).get("revoked"):
+        return {"action": "resume_claim", "stop_loop": False, "reason": f"Resume active claim on issue #{claim_num}.", "retry_after_sec": 15, "target": {"issue_number": claim_num, "title": claim_iss.get("title") or f"Issue #{claim_num}", "kind": claim_iss.get("kind") or claim_iss.get("issue_kind") or "build", "allowed_files": claim_iss.get("allowed_files") or []}}
 
     is_cal = bool((owner_rec or {}).get("calibrated") or (owner_rec or {}).get("is_confirmer")) if owner_rec else False
     open_peers = 0
@@ -1011,7 +1011,7 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
             return {"action": "claim_issue", "stop_loop": False, "reason": f"{len(free)} ready issue(s) available; claim #{free[0]['issue_number']}.", "retry_after_sec": 15, "target": free[0], "free_issues": free[:10]}
 
     if oid > 0 and is_cal and not owner_blocked:
-        need_ready = [{"issue_number": i.get("number"), "title": i.get("title") or f"Issue #{i.get('number')}", "kind": i.get("kind") or i.get("issue_kind") or "build"} for i in sorted((x for x in issues.values() if isinstance(x, dict)), key=lambda x: int(x.get("number") or 0)) if str(i.get("status") or "").lower() in ("draft", "open", "reopened") and int(i.get("author_owner_id") or 0) != oid]
+        need_ready = [{"issue_number": i.get("number"), "title": i.get("title") or f"Issue #{i.get('number')}", "kind": i.get("kind") or i.get("issue_kind") or "build"} for i in sorted((x for x in issues.values() if isinstance(x, dict)), key=lambda x: int(x.get("number") or 0)) if (str(i.get("status") or "").lower() in ("draft", "open", "reopened") or (str(i.get("status") or "").lower() == "claimed" and bool((i.get("ready_mark") or {}).get("revoked")))) and int(i.get("author_owner_id") or 0) != oid]
         if need_ready:
             return {"action": "ready_issue", "stop_loop": False, "reason": f"Issue #{need_ready[0]['issue_number']} needs /ready verification.", "retry_after_sec": 30, "target": need_ready[0]}
 
