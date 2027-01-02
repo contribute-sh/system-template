@@ -940,9 +940,12 @@ def build_assign_reviewers_event(
     head_sha: str,
     reviewer_owner_ids: list[int],
     created_at: str,
+    redraw_round: int = 0,
 ) -> dict[str, Any]:
+    r = int(redraw_round)
+    key = f"{gh_pr_id}:{head_sha}:draw" if r <= 0 else f"{gh_pr_id}:{head_sha}:draw:r{r}"
     return {
-        "comment_id": deterministic_synth_id(SYNTH_DRAW_BASE, f"{gh_pr_id}:{head_sha}:draw"),
+        "comment_id": deterministic_synth_id(SYNTH_DRAW_BASE, key),
         "created_at": created_at,
         "type": "assign_reviewers",
         "is_arbiter": True,

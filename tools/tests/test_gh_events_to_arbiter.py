@@ -919,6 +919,13 @@ class TestGhEventsToArbiter(unittest.TestCase):
             self.assertTrue(all(f.is_file() for f in obj_files))
             self.assertEqual(len({json.loads(f.read_text(encoding="utf-8"))["id"] for f in obj_files}), 2)
 
+        # Replacement draw events on the same head_sha must receive distinct deterministic comment_ids
+        ev_r0 = bridge.build_assign_reviewers_event(7, 700, "a" * 40, [101, 102], "2027-01-01T00:00:00Z", redraw_round=0)
+        ev_r1 = bridge.build_assign_reviewers_event(7, 700, "a" * 40, [103], "2027-01-01T07:00:00Z", redraw_round=1)
+        ev_r1_retry = bridge.build_assign_reviewers_event(7, 700, "a" * 40, [103], "2027-01-01T07:05:00Z", redraw_round=1)
+        self.assertNotEqual(ev_r0["comment_id"], ev_r1["comment_id"])
+        self.assertEqual(ev_r1["comment_id"], ev_r1_retry["comment_id"])
+
 
 if __name__ == "__main__":
     unittest.main()
