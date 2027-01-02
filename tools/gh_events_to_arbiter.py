@@ -1049,12 +1049,12 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
     open_prs = sorted((p for p in prs.values() if isinstance(p, dict) and str(p.get("state") or "").lower() == "open"), key=lambda p: int(p.get("number") or 0))
     my_prs = [p for p in open_prs if oid > 0 and int(p.get("author_owner_id") or 0) == oid]
 
-    for pr in my_prs:
-        objs = [o for o in (pr.get("objections") or []) if isinstance(o, dict) and str(o.get("status") or "open").lower() in ("open", "upheld") and not o.get("resolved")]
-        if objs:
-            return {"action": "fix_objection", "stop_loop": False, "reason": f"PR #{pr.get('number')} has {len(objs)} open objection(s).", "retry_after_sec": 15, "target": {"pr_number": pr.get("number"), "head_sha": pr.get("head_sha"), "objections": objs}}
-
     live_by_num = {int(c.get("number") or 0): c for c in (pr_checks or []) if isinstance(c, dict) and int(c.get("number") or 0) > 0}
+    for pr in my_prs:
+        pr_head = str((live_by_num.get(int(pr.get("number") or 0)) or {}).get("headRefOid") or pr.get("head_sha") or "")
+        objs = [o for o in (pr.get("objections") or []) if isinstance(o, dict) and not o.get("resolved") and (str(o.get("status") or "open").lower() == "open" or (str(o.get("status") or "").lower() == "upheld" and (not pr_head or not o.get("head_sha") or o.get("head_sha") == pr_head)))]
+        if objs:
+            return {"action": "fix_objection", "stop_loop": False, "reason": f"PR #{pr.get('number')} has {len(objs)} open objection(s).", "retry_after_sec": 15, "target": {"pr_number": pr.get("number"), "head_sha": pr_head or pr.get("head_sha"), "objections": objs}}
     for num in sorted({int(p.get("number") or 0) for p in my_prs} | set(live_by_num)):
         pr = next((p for p in my_prs if int(p.get("number") or 0) == num), {})
         live = live_by_num.get(num) or {}
