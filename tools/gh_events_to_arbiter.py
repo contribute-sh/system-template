@@ -969,6 +969,9 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
             if any(int(c.get("owner_id") or 0) == oid for c in confs) or len(confs) >= (2 if kind in ("shape", "upkeep") else 1):
                 continue
             open_peers += 1
+            rm = (iss_rec or {}).get("ready_mark") or {}
+            if rm.get("revoked") or (iss_rec and iss_rec.get("live_issue_body_hash") and rm.get("issue_body_hash") and iss_rec.get("live_issue_body_hash") != rm.get("issue_body_hash")):
+                continue
             if any(isinstance(o, dict) and int(o.get("owner_id") or 0) == oid and (not head or not o.get("head_sha") or o.get("head_sha") == head) for o in (pr.get("objections") or [])):
                 continue
             entry = {"pr_number": pr.get("number"), "head_sha": head, "kind": kind, "issue_number": iss_num}
