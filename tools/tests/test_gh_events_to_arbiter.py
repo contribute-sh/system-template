@@ -858,7 +858,12 @@ class TestGhEventsToArbiter(unittest.TestCase):
         self.assertEqual((bridge.compute_next_work(rev_pr, owner_id=201)["action"], bridge.compute_next_work(rev_pr, owner_id=201)["target"]["issue_number"]), ("ready_issue", 3))
         full_rd = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "build", "review_assignments": [{"owner_id": 1, "redrawn": True}, {"owner_id": 2, "redrawn": True}, {"owner_id": 3, "redrawn": True}]})
         part_rd = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "build", "review_assignments": [{"owner_id": 1, "redrawn": False, "model_family": "anthropic"}, {"owner_id": 2, "redrawn": False, "model_family": "anthropic"}, {"owner_id": 3, "redrawn": True}]}, owners={"1": {"owner_id": 1, "model_family": "anthropic"}, "4": {"owner_id": 4, "model_family": "anthropic"}, "5": {"owner_id": 5, "model_family": "openai"}})
-        self.assertEqual((full_rd["min_families"], part_rd["min_families"], part_rd["prefer_exclude_ids"]), (2, 1, [1, 4]))
+        under_rd = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "shape", "review_assignments": [{"owner_id": 1, "redrawn": False, "model_family": "anthropic"}]})
+        self.assertEqual((full_rd["min_families"], part_rd["min_families"], part_rd["prefer_exclude_ids"], under_rd["needs_draw"], under_rd["needed_count"], under_rd["round_num"], under_rd["is_redraw"]), (2, 1, [1, 4], True, 2, 1, False))
+        unass = json.loads(json.dumps(waiting)); unass["pull_requests"]["11"]["review_assignments"] = [{"owner_id": 203, "redrawn": False}, {"owner_id": 201, "redrawn": True}]
+        self.assertEqual(bridge.compute_next_work(unass, owner_id=201)["action"], "ready_issue")
+        unass["pull_requests"]["11"]["review_assignments"] = []
+        self.assertEqual(bridge.compute_next_work(unass, owner_id=201)["action"], "review_pr")
 
     def test_security_phase0_relay_owner_header_injection_rejected(self) -> None:
         relay_id = 272759852

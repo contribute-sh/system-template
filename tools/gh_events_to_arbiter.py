@@ -1016,12 +1016,12 @@ def compute_pr_redraw_plan(
     redrawn_count = sum(1 for a in assignments if a.get("redrawn"))
     pr_pending = [p for p in (pending_redraws or []) if isinstance(p, dict) and int(p.get("pr_number") or 0) == pr_num]
     needed = max(0, target_panel_size - len(active_ids))
-    if (redrawn_count == 0 and not pr_pending) or needed <= 0:
+    if needed <= 0:
         return {**noop, "exclude_ids": active_ids, "retained_families": retained_fams}
     round_num = max(len(assignments), redrawn_count, int(pr_rec.get("redraw_count") or 0), len(pr_pending), 1)
     min_fams = 2 if (not active_ids or (len(retained_fams) < 2 and needed >= 2)) else 1
     prefer_ex = sorted({int(o.get("owner_id") or k) for k, o in (owners or {}).items() if isinstance(o, dict) and str(o.get("model_family") or "").lower() in retained_fams}) if len(retained_fams) == 1 and needed == 1 else []
-    return {"needs_draw": True, "is_redraw": True, "needed_count": needed, "exclude_ids": active_ids, "prefer_exclude_ids": prefer_ex, "round_num": round_num, "min_families": min_fams, "retained_families": retained_fams}
+    return {"needs_draw": True, "is_redraw": bool(redrawn_count > 0 or pr_pending), "needed_count": needed, "exclude_ids": active_ids, "prefer_exclude_ids": prefer_ex, "round_num": round_num, "min_families": min_fams, "retained_families": retained_fams}
 
 
 def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: str = "", pr_checks: list[dict[str, Any]] | None = None, now_utc: dt.datetime | None = None) -> dict[str, Any]:
@@ -1099,9 +1099,10 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
             if any(isinstance(o, dict) and int(o.get("owner_id") or 0) == oid and (not head or not o.get("head_sha") or o.get("head_sha") == head) for o in (pr.get("objections") or [])):
                 continue
             entry = {"pr_number": pr.get("number"), "head_sha": head, "kind": kind, "issue_number": iss_num}
-            if any(isinstance(a, dict) and int(a.get("owner_id") or 0) == oid and not a.get("redrawn") and not a.get("responded_at") for a in (pr.get("review_assignments") or [])):
+            assigns = [a for a in (pr.get("review_assignments") or []) if isinstance(a, dict)]
+            if any(int(a.get("owner_id") or 0) == oid and not a.get("redrawn") for a in assigns):
                 assigned.append(entry)
-            else:
+            elif not assigns:
                 confirmable.append(entry)
         if assigned or confirmable:
             pick = (assigned or confirmable)[0]
