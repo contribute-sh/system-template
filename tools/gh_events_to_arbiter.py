@@ -1113,12 +1113,12 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
         free, clause_authors = [], st.get("clause_test_authors") or {}
         for iss in sorted((i for i in issues.values() if isinstance(i, dict)), key=lambda i: int(i.get("number") or 0)):
             kind = str(iss.get("kind") or iss.get("issue_kind") or "build").lower()
-            if str(iss.get("status") or "").lower() != "ready" or iss.get("active_claim"):
+            if str(iss.get("status") or "").lower() != "ready" or iss.get("active_claim") or (kind == "bug_fix" and not (st.get("meta") or {}).get("release_tagged_at")):
                 continue
             if any(int(d) not in merged_issues for d in (iss.get("depends_on") or []) if str(d).isdigit()):
                 continue
             test_authors = {int(x) for x in (iss.get("test_author_owner_ids") or []) if str(x).isdigit()} | {int(x) for cl in (iss.get("clauses") or []) for x in (clause_authors.get(str(cl)) or []) if str(x).isdigit()}
-            if oid > 0 and kind == "build" and (int(iss.get("author_owner_id") or 0) == oid or oid in test_authors or (duty_bal > 0 and open_peers > 0)):
+            if oid > 0 and kind in ("build", "bug_fix") and (int(iss.get("author_owner_id") or 0) == oid or oid in test_authors or (kind == "build" and duty_bal > 0 and open_peers > 0)):
                 continue
             free.append({"issue_number": iss.get("number"), "title": iss.get("title") or f"Issue #{iss.get('number')}", "kind": kind, "points": iss.get("points") or 1, "allowed_files": iss.get("allowed_files") or []})
         if free:
