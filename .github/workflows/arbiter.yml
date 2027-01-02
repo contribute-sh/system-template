@@ -3,7 +3,7 @@ name: Arbiter
 # Automated 6-primitive Arbiter workflow (replaces manual visit.py):
 # - Serialized via `concurrency: { group: arbiter-ledger, cancel-in-progress: false }` so bursts never drop commands.
 # - NEVER triggers on `pull_request_target` and NEVER executes untrusted PR code on the host (only trusted `main` + `ledger`).
-# - Checks out pinned `contribute-sh/arbiter@v1.1.0` and `contribute-sh/check-runner@v1.0.0` natively in Actions.
+# - Checks out pinned `contribute-sh/arbiter@v1.1.4` and `contribute-sh/check-runner@v1.0.3` natively in Actions.
 # - Converts GitHub REST comments to canonical Arbiter Event JSON via `tools/gh_events_to_arbiter.py`,
 #   runs `arbiter reduce` atomically (#6), draws 3 multi-family reviewers (`arbiter draw`, G2),
 #   builds prose-stripped review bundles (`arbiter bundle`, strip_prose=True + Tests=2, G1),
@@ -56,6 +56,7 @@ jobs:
           path: repo
           fetch-depth: 0
           token: ${{ steps.arbiter-app-token.outputs.token }}
+          persist-credentials: false
 
       - name: Checkout orphan ledger branch with full history
         uses: actions/checkout@v4
@@ -64,20 +65,21 @@ jobs:
           path: _ledger
           fetch-depth: 0
           token: ${{ steps.arbiter-app-token.outputs.token }}
+          persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/arbiter@v1.1.0
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.4
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/arbiter
-          ref: v1.1.0
+          ref: v1.1.4
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.0
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.3
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.0
+          ref: v1.0.3
           path: _check-runner
           persist-credentials: false
 
@@ -99,6 +101,7 @@ jobs:
       - name: Run atomic arbiter reduce, reviewer draw, prose-stripped bundle, arbiter/ready, auto-merge, auto-revert, and release gate
         env:
           ARBITER_TOKEN: ${{ steps.arbiter-app-token.outputs.token }}
+          ARBITER_DRAW_SECRET: ${{ secrets.ARBITER_DRAW_SECRET || '' }}
           TARGET_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_ID: ${{ github.run_id }}
@@ -110,9 +113,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. Drain GitHub comments, PRs, open issues, PR files, and unregistered >=90d user profiles
+          # 1. Drain GitHub comments, PRs, open issues, PR files, and unregistered >=90d user profiles (paginated: H-6)
           python3 - <<'PY'
-          import datetime as dt, json, os, pathlib, urllib.parse, urllib.request
+          import datetime as dt, json, os, pathlib, re, urllib.parse, urllib.request
 
           repo = os.environ["TARGET_REPO"]
           token = os.environ["ARBITER_TOKEN"]
@@ -125,6 +128,16 @@ jobs:
               ts = dt.datetime.fromisoformat(last.replace("Z", "+00:00")) - dt.timedelta(minutes=5)
               since = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
 
+          def _next_link(link_header):
+              if not link_header:
+                  return None
+              for part in link_header.split(","):
+                  if 'rel="next"' in part:
+                      m = re.search(r"<([^>]+)>", part)
+                      if m:
+                          return m.group(1)
+              return None
+
           def gh_get(url):
               req = urllib.request.Request(
                   url,
@@ -133,16 +146,42 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as resp:
                   return json.loads(resp.read().decode("utf-8"))
 
+          def gh_get_paginated(url, max_pages=10):
+              out = []
+              cur = url
+              for _ in range(max_pages):
+                  if not cur:
+                      break
+                  req = urllib.request.Request(
+                      cur,
+                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      chunk = json.loads(resp.read().decode("utf-8"))
+                      nxt = _next_link(resp.headers.get("Link"))
+                  if isinstance(chunk, list):
+                      out.extend(chunk)
+                  else:
+                      break
+                  cur = nxt
+              return out
+
           repo_meta = gh_get(f"https://api.github.com/repos/{repo}")
           repo_id = int(repo_meta.get("id") or (st.get("meta") or {}).get("github_repo_id") or 0)
 
           comments_url = f"https://api.github.com/repos/{repo}/issues/comments?per_page=100"
           if since:
               comments_url += f"&since={since}"
-          comments = gh_get(comments_url)
-          all_prs = gh_get(f"https://api.github.com/repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=50")
+          comments = gh_get_paginated(comments_url, max_pages=10)
+          all_prs = gh_get_paginated(
+              f"https://api.github.com/repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=100",
+              max_pages=5,
+          )
           open_prs = [p for p in all_prs if str(p.get("state") or "").lower() == "open"]
-          open_issues = gh_get(f"https://api.github.com/repos/{repo}/issues?state=open&per_page=100")
+          open_issues = gh_get_paginated(
+              f"https://api.github.com/repos/{repo}/issues?state=open&per_page=100",
+              max_pages=10,
+          )
 
           # Fetch changed file names for open PRs (and newly merged PRs not yet in ledger state)
           existing_prs = st.get("pull_requests") or {}
@@ -155,7 +194,10 @@ jobs:
               ex = existing_prs.get(str(num))
               head_sha = str((pr.get("head") or {}).get("sha") or "")
               if is_open or (ex is None and pr.get("merged_at")) or (ex and ex.get("head_sha") != head_sha):
-                  files_resp = gh_get(f"https://api.github.com/repos/{repo}/pulls/{num}/files?per_page=100")
+                  files_resp = gh_get_paginated(
+                      f"https://api.github.com/repos/{repo}/pulls/{num}/files?per_page=100",
+                      max_pages=10,
+                  )
                   pr_files[str(num)] = [str(f.get("filename") or "") for f in files_resp if f.get("filename")]
 
           # Discover unregistered actor logins from comments, PRs, issues, and existing ledger.ndjson
@@ -227,18 +269,20 @@ jobs:
             --now "${NOW_UTC}"
 
           # 2. Auto-lapse expired claims (48h inactivity / 7d active max), then for each open PR:
-          #    draw 3 multi-family reviewers (and replace silent >6h reviewers automatically),
-          #    build prose-stripped bundle, normalize real GitHub check runs (all 5 required checks),
-          #    record checks_reported, execute reviewer fresh cases via sealed runner,
-          #    evaluate `arbiter can-merge`, publish `arbiter/ready`, and auto-merge via Arbiter App token (#7)
+          #    draw 3 multi-family reviewers (and replace silent >6h reviewers automatically), build prose-stripped
+          #    bundle, normalize real GitHub check runs (all 5 required checks), execute open-objection & confirmation
+          #    fresh cases via token-scrubbed sealed runner, record checks_reported, evaluate `arbiter can-merge`,
+          #    publish `arbiter/ready`, and auto-merge via Arbiter App token (#7)
           python3 - <<'PY'
-          import datetime as dt, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, urllib.request
+          import base64, datetime as dt, hashlib, hmac, json, os, pathlib, re, shutil, subprocess, sys, tempfile, urllib.request
 
           sys.path.insert(0, str(pathlib.Path("repo/tools").resolve()))
           import gh_events_to_arbiter as bridge
 
           repo = os.environ["TARGET_REPO"]
           token = os.environ["ARBITER_TOKEN"]
+          draw_secret = os.environ.get("ARBITER_DRAW_SECRET", "").strip()
+          main_sha_env = os.environ.get("MAIN_SHA", "").strip()
           arbiter_bin = os.environ["ARBITER_BIN"]
           automerge = os.environ["ARBITER_AUTOMERGE"].lower() == "true"
           sealed_script = os.environ["RUN_SEALED_CASES"]
@@ -246,6 +290,19 @@ jobs:
           now_iso = os.environ.get("NOW_UTC") or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           now_dt = bridge.parse_iso_utc(now_iso) or dt.datetime.now(dt.timezone.utc)
           pulled_image = False
+
+          _TOKEN_KEYS = frozenset({
+              "ARBITER_TOKEN",
+              "ARBITER_DRAW_SECRET",
+              "CLERK_TOKEN",
+              "GITHUB_TOKEN",
+              "GH_TOKEN",
+              "ARBITER_APP_PRIVATE_KEY",
+              "CLERK_APP_PRIVATE_KEY",
+          })
+          clean_env = {k: v for k, v in os.environ.items() if k not in _TOKEN_KEYS}
+          git_auth_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+          git_auth_args = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {git_auth_b64}"]
 
           def ensure_pinned_image_pulled():
               global pulled_image
@@ -267,6 +324,31 @@ jobs:
                   subprocess.run(["docker", "pull", ref], check=True)
                   pulled_image = True
 
+          def resolve_safe_fresh_files(pr_stage_path, ref_paths):
+              stage_root = pathlib.Path(pr_stage_path).resolve()
+              fresh_root = (stage_root / "tests" / "fresh").resolve()
+              resolved = []
+              bad = []
+              for raw_path in ref_paths:
+                  safe_rel = bridge.is_safe_fresh_case_path(raw_path)
+                  if safe_rel is None:
+                      bad.append(f"invalid_path:{raw_path}")
+                      continue
+                  cand = pathlib.Path(pr_stage_path) / safe_rel
+                  if cand.is_symlink():
+                      bad.append(f"symlink_forbidden:{safe_rel}")
+                      continue
+                  try:
+                      real_cand = cand.resolve(strict=True)
+                  except OSError:
+                      bad.append(f"missing_file:{safe_rel}")
+                      continue
+                  if not real_cand.is_file() or not real_cand.is_relative_to(fresh_root):
+                      bad.append(f"outside_fresh_root:{safe_rel}")
+                      continue
+                  resolved.append(str(real_cand))
+              return resolved, bad
+
           def gh(method, path, payload=None):
               data = json.dumps(payload).encode("utf-8") if payload is not None else None
               headers = {
@@ -280,10 +362,16 @@ jobs:
                   raw = resp.read().decode("utf-8")
                   return json.loads(raw) if raw.strip() else {}
 
+          followup_journal_path = pathlib.Path("/tmp/arbiter_followup_journal.json")
+          followup_journal = []
+          followup_journal_path.unlink(missing_ok=True)
+
           def reduce_followup(events):
               if not events:
                   return
-              ev_path = pathlib.Path("/tmp/arbiter_followup_events.json")
+              followup_journal.extend(events)
+              followup_journal_path.write_text(json.dumps(followup_journal, indent=2) + "\n", encoding="utf-8")
+              ev_path = pathlib.Path("/tmp/arbiter_followup_batch.json")
               ev_path.write_text(json.dumps(events, indent=2) + "\n", encoding="utf-8")
               subprocess.run(
                   [
@@ -339,12 +427,13 @@ jobs:
                       "python3", "repo/tools/gh_events_to_arbiter.py", "prepare-checks",
                       "--head-sha", head_sha,
                       "--check-runs", str(raw_runs_path),
+                      "--require-actions-app",
                       "--out", str(checks_path),
                   ],
                   check=True,
               )
 
-              # Check if all 5 required checks passed on head_sha; record checks_reported immediately for #9 self-fix
+              # Check if all 5 required checks passed on head_sha
               norm_checks = json.loads(checks_path.read_text(encoding="utf-8"))
               passed_names = {
                   str(r.get("name") or "").strip().lower()
@@ -353,8 +442,137 @@ jobs:
                   and str(r.get("conclusion") or "").lower() == "success"
               }
               all_five_green = all(req.lower() in passed_names for req in norm_checks.get("required_checks", []))
+
+              # Fetch PR head git object for merge-tree, bundle, and sealed fresh-case verification (never executed on host!)
+              subprocess.run(
+                  ["git", "-C", "repo", *git_auth_args, "fetch", "--no-tags", "origin", f"pull/{num}/head"],
+                  check=False,
+              )
+
+              # Extract confirmation & open-objection fresh cases (strictly validated inside tests/fresh/*.json)
+              fresh_cases_dir = pathlib.Path(f"/tmp/fresh-cases-{num}")
+              obj_cases_dir = pathlib.Path(f"/tmp/obj-fresh-cases-{num}")
+              shutil.rmtree(fresh_cases_dir, ignore_errors=True)
+              shutil.rmtree(obj_cases_dir, ignore_errors=True)
+              extract_proc = subprocess.run(
+                  [
+                      "python3", "repo/tools/gh_events_to_arbiter.py", "extract-fresh-cases",
+                      "--state", "_ledger/state.json",
+                      "--pr", num,
+                      "--out-dir", str(fresh_cases_dir),
+                      "--objections-out-dir", str(obj_cases_dir),
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              fresh_meta = json.loads(extract_proc.stdout)
+              fresh_results_path = pathlib.Path(f"/tmp/fresh-results-{num}.json")
+              if fresh_results_path.exists():
+                  fresh_results_path.unlink()
+              obj_results_path = pathlib.Path(f"/tmp/obj-fresh-results-{num}.json")
+              if obj_results_path.exists():
+                  obj_results_path.unlink()
+
+              need_conf_fresh = fresh_meta.get("total_fresh", 0) > 0
+              need_obj_fresh = all_five_green and fresh_meta.get("objection_total", 0) > 0
+              objection_fresh_verified = False
+
+              if (need_conf_fresh or need_obj_fresh) and pathlib.Path(sealed_script).is_file():
+                  ensure_pinned_image_pulled()
+                  with tempfile.TemporaryDirectory(prefix=f"arbiter-pr-{num}-") as pr_stage:
+                      subprocess.run(
+                          ["git", "-C", "repo", "worktree", "add", "--detach", pr_stage, head_sha],
+                          check=True,
+                      )
+                      try:
+                          if need_obj_fresh:
+                              obj_bad = list(fresh_meta.get("objection_invalid_paths") or [])
+                              obj_files, ref_bad = resolve_safe_fresh_files(
+                                  pr_stage, fresh_meta.get("objection_referenced_paths") or []
+                              )
+                              obj_bad.extend(ref_bad)
+                              if not obj_bad:
+                                  cmd_obj = [
+                                      "python3", sealed_script,
+                                      "--lockfile", "repo/check-runner.lock",
+                                      "--workspace", pr_stage,
+                                      "--out", str(obj_results_path),
+                                  ]
+                                  if obj_cases_dir.is_dir():
+                                      cmd_obj.extend(["--fresh-dir", str(obj_cases_dir)])
+                                  if sealed_go_pkg:
+                                      cmd_obj.extend(["--go-pkg", sealed_go_pkg])
+                                  for fp in obj_files:
+                                      cmd_obj.extend(["--fresh-file", fp])
+                                  subprocess.run(cmd_obj, env=clean_env, check=False)
+                                  if obj_results_path.is_file():
+                                      try:
+                                          ores = json.loads(obj_results_path.read_text(encoding="utf-8"))
+                                          osum = ores.get("summary") or {}
+                                          ftot = int(osum.get("fresh_total") or 0)
+                                          fpass = int(osum.get("fresh_passed") or 0)
+                                          expected_obj = int(fresh_meta.get("objection_total") or 0)
+                                          if (
+                                              str(ores.get("stage") or "") == "exec"
+                                              and ftot > 0
+                                              and ftot >= expected_obj
+                                              and fpass == ftot
+                                              and int(osum.get("errors") or 0) == 0
+                                              and int(osum.get("skipped") or 0) == 0
+                                          ):
+                                              objection_fresh_verified = True
+                                      except ValueError:
+                                          objection_fresh_verified = False
+
+                          if need_conf_fresh:
+                              conf_bad = list(fresh_meta.get("invalid_paths") or [])
+                              conf_files, ref_bad = resolve_safe_fresh_files(
+                                  pr_stage, fresh_meta.get("referenced_paths") or []
+                              )
+                              conf_bad.extend(ref_bad)
+                              if conf_bad:
+                                  fresh_results_path.write_text(
+                                      json.dumps(
+                                          {
+                                              "passed": False,
+                                              "summary": {
+                                                  "total": 0,
+                                                  "passed": 0,
+                                                  "failed": len(conf_bad),
+                                                  "errors": len(conf_bad),
+                                                  "skipped": 0,
+                                                  "fresh_total": 0,
+                                                  "fresh_passed": 0,
+                                              },
+                                              "cases": {},
+                                              "error": f"invalid or missing fresh_case_path: {', '.join(conf_bad)}",
+                                          },
+                                          indent=2,
+                                      ) + "\n",
+                                      encoding="utf-8",
+                                  )
+                              else:
+                                  cmd_sealed = [
+                                      "python3", sealed_script,
+                                      "--lockfile", "repo/check-runner.lock",
+                                      "--workspace", pr_stage,
+                                      "--fresh-dir", str(fresh_cases_dir),
+                                      "--out", str(fresh_results_path),
+                                  ]
+                                  if sealed_go_pkg:
+                                      cmd_sealed.extend(["--go-pkg", sealed_go_pkg])
+                                  for fp in conf_files:
+                                      cmd_sealed.extend(["--fresh-file", fp])
+                                  subprocess.run(cmd_sealed, env=clean_env, check=False)
+                      finally:
+                          subprocess.run(["git", "-C", "repo", "worktree", "remove", "--force", pr_stage], check=False)
+
+              # Record checks_reported (and sealed open-objection verification for #9 self-fix)
               if pr_rec is not None and all_five_green and (
-                  not pr_rec.get("checks_green") or pr_rec.get("checks_head_sha") != head_sha
+                  not pr_rec.get("checks_green")
+                  or pr_rec.get("checks_head_sha") != head_sha
+                  or (objection_fresh_verified and pr_rec.get("objection_fresh_verified_head_sha") != head_sha)
               ):
                   reduce_followup([
                       bridge.build_checks_reported_event(
@@ -364,60 +582,96 @@ jobs:
                           checks_green=True,
                           created_at=now_iso,
                           changed_files=changed_files,
+                          objection_fresh_cases_verified=objection_fresh_verified,
                       )
                   ])
                   state = json.loads(pathlib.Path("_ledger/state.json").read_text(encoding="utf-8"))
                   pr_rec = (state.get("pull_requests") or {}).get(num)
 
-              # Fetch PR head git object for merge-tree & bundle verification (never executed on host!)
-              subprocess.run(["git", "-C", "repo", "fetch", "--no-tags", "origin", f"pull/{num}/head"], check=False)
-
-              # Draw 3 reviewers across >= 2 model families (G2) and replace silent >6h reviewers automatically
-              draw_plan = bridge.compute_pr_redraw_plan(pr_rec, pending_redraws=(state.get("system") or {}).get("pending_redraws") or [], owners=state.get("owners"))
+              # Draw up to 3 active reviewers across >= 2 model families (G2) using unpredictable HMAC seed (H-4),
+              # including replacement draws whenever silent reviewers are marked redrawn.
+              draw_plan = bridge.compute_pr_redraw_plan(
+                  pr_rec,
+                  pending_redraws=(state.get("system") or {}).get("pending_redraws") or [],
+                  owners=state.get("owners"),
+              )
               round_num = int(draw_plan["round_num"])
-              seed_str = f"{repo}:{num}:{head_sha}" if not draw_plan["is_redraw"] else f"{repo}:{num}:{head_sha}:redraw:{round_num}"
-              seed, draw_path = hashlib.sha256(seed_str.encode("utf-8")).hexdigest(), pathlib.Path(f"/tmp/draw-{num}.json")
-              if draw_path.exists():
-                  draw_path.unlink()
-              base_cmd = [arbiter_bin, "draw", "--state", "_ledger/state.json", "--pr", num, "--seed", seed, "--count", str(max(1, draw_plan["needed_count"])), "--min-families", str(draw_plan.get("min_families", 2)), "--now", now_iso, "--out", str(draw_path)]
-              if draw_plan["needs_draw"]:
+              already_assigned_ids = {int(a["owner_id"]) for a in ((pr_rec or {}).get("review_assignments") or []) if a.get("owner_id")}
+              if pr_rec is not None and draw_plan["needs_draw"]:
+                  pr_created_at = str(pr.get("created_at") or "")
+                  if draw_secret:
+                      seed = hmac.new(
+                          draw_secret.encode("utf-8"),
+                          f"{repo}:{num}:{head_sha}:{pr_created_at}:r{round_num}".encode("utf-8"),
+                          hashlib.sha256,
+                      ).hexdigest()
+                  else:
+                      ndjson_sha = str((state.get("meta") or {}).get("ndjson_sha256") or "")
+                      seed = hashlib.sha256(
+                          f"{repo}:{num}:{head_sha}:{pr_created_at}:r{round_num}:{main_sha_env}:{ndjson_sha}".encode("utf-8")
+                      ).hexdigest()
+                  draw_path = pathlib.Path(f"/tmp/draw-{num}.json")
+                  if draw_path.exists():
+                      draw_path.unlink()
+                  draw_cmd = [
+                      arbiter_bin, "draw",
+                      "--state", "_ledger/state.json",
+                      "--pr", num,
+                      "--seed", seed,
+                      "--count", str(max(1, draw_plan["needed_count"])),
+                      "--min-families", str(draw_plan.get("min_families", 2)),
+                      "--now", now_iso,
+                      "--out", str(draw_path),
+                  ]
                   pref_ex = sorted(set(draw_plan["exclude_ids"]) | set(draw_plan.get("prefer_exclude_ids") or []))
                   if pref_ex != draw_plan["exclude_ids"]:
-                      subprocess.run(base_cmd + ["--exclude", ",".join(str(x) for x in pref_ex)], check=False)
+                      subprocess.run(draw_cmd + ["--exclude", ",".join(str(x) for x in pref_ex)], check=False)
                   if not draw_path.is_file() or not (json.loads(draw_path.read_text(encoding="utf-8")).get("reviewers")):
-                      subprocess.run(base_cmd + (["--exclude", ",".join(str(x) for x in draw_plan["exclude_ids"])] if draw_plan["exclude_ids"] else []), check=False)
-              if pr_rec is not None and draw_plan["needs_draw"] and draw_path.is_file():
-                  draw_res = json.loads(draw_path.read_text(encoding="utf-8"))
-                  reviewers = draw_res.get("reviewers") or []
-                  if reviewers:
-                      followup_events.append(
-                          bridge.build_assign_reviewers_event(
-                              pr_number=pr_int,
-                              gh_pr_id=gh_pr_id,
-                              head_sha=head_sha,
-                              reviewer_owner_ids=[int(r["owner_id"]) for r in reviewers],
-                              created_at=now_iso,
-                              round_num=round_num,
+                      subprocess.run(draw_cmd + (["--exclude", ",".join(str(x) for x in draw_plan["exclude_ids"])] if draw_plan["exclude_ids"] else []), check=False)
+                  if draw_path.is_file():
+                      draw_res = json.loads(draw_path.read_text(encoding="utf-8"))
+                      reviewers = [
+                          r for r in (draw_res.get("reviewers") or [])
+                          if int(r["owner_id"]) not in already_assigned_ids
+                      ][:draw_plan["needed_count"]]
+                      if reviewers:
+                          # Persist assignments immediately so replacement reviewers are active before can-merge runs.
+                          reduce_followup([
+                              bridge.build_assign_reviewers_event(
+                                  pr_number=pr_int,
+                                  gh_pr_id=gh_pr_id,
+                                  head_sha=head_sha,
+                                  reviewer_owner_ids=[int(r["owner_id"]) for r in reviewers],
+                                  created_at=now_iso,
+                                  redraw_round=round_num,
+                              )
+                          ])
+                          state = json.loads(pathlib.Path("_ledger/state.json").read_text(encoding="utf-8"))
+                          pr_rec = (state.get("pull_requests") or {}).get(num)
+                          marker = f"<!-- arbiter-draw:pr={num}:sha={head_sha[:12]}:r={round_num} -->"
+                          legacy_marker = f"<!-- arbiter-draw:pr={num}:sha={head_sha[:12]} -->"
+                          legacy_clerk_marker = f"<!-- clerk-draw:pr={num}:sha={head_sha[:12]} -->"
+                          existing_comments = gh("GET", f"repos/{repo}/issues/{num}/comments?per_page=100")
+                          has_marker = any(
+                              (marker in str(c.get("body") or ""))
+                              or (round_num == 0 and (legacy_marker in str(c.get("body") or "") or legacy_clerk_marker in str(c.get("body") or "")))
+                              for c in existing_comments
                           )
-                      )
-                      marker = f"<!-- arbiter-redraw:pr={num}:sha={head_sha[:12]}:r={round_num} -->" if draw_plan["is_redraw"] else f"<!-- arbiter-draw:pr={num}:sha={head_sha[:12]} -->"
-                      legacy_marker = marker if draw_plan["is_redraw"] else f"<!-- clerk-draw:pr={num}:sha={head_sha[:12]} -->"
-                      existing_comments = gh("GET", f"repos/{repo}/issues/{num}/comments?per_page=100")
-                      if not any((marker in str(c.get("body") or "") or legacy_marker in str(c.get("body") or "")) for c in existing_comments):
-                          rlist = ", ".join(f"`{r['login']}` ({r['model_family']})" for r in reviewers)
-                          req_confs = 2 if str(pr_rec.get("kind") or "") in ("shape", "upkeep") else 1
-                          verb = f"Redrew replacement reviewer(s) (round {round_num})" if draw_plan["is_redraw"] else "Drawn reviewers"
-                          panel_fams = set(draw_plan.get("retained_families") or []) | ({str(r.get("model_family") or "").lower() for r in reviewers} - {"", "unknown"})
-                          comment_body = (
-                              f"[arbiter] {verb} for PR #{num} at `{head_sha[:12]}` "
-                              f"(needs {req_confs} confirmation(s), multi-family={len(panel_fams) >= 2}): "
-                              f"{rlist}\n\n"
-                              f"Review strictly from the prose-stripped diff and clause spec inside `check-runner`, "
-                              f"then post `/confirm {head_sha[:12]}` or `/object <reason>` with rationale and a fresh test case.\n"
-                              f"{marker}\n"
-                          )
-                          gh("POST", f"repos/{repo}/issues/{num}/comments", {"body": comment_body})
-                          print(f"[arbiter] Posted reviewer draw comment on PR #{num}: {rlist}")
+                          if not has_marker:
+                              rlist = ", ".join(f"`{r['login']}` ({r['model_family']})" for r in reviewers)
+                              req_confs = 2 if str(pr_rec.get("kind") or "") in ("shape", "upkeep") else 1
+                              draw_label = f"Replacement reviewers drawn (round {round_num})" if draw_plan["is_redraw"] else "Drawn reviewers"
+                              panel_fams = set(draw_plan.get("retained_families") or []) | ({str(r.get("model_family") or "").lower() for r in reviewers} - {"", "unknown"})
+                              comment_body = (
+                                  f"[arbiter] {draw_label} for PR #{num} at `{head_sha[:12]}` "
+                                  f"(needs {req_confs} confirmation(s), multi-family={len(panel_fams) >= 2}): "
+                                  f"{rlist}\n\n"
+                                  f"Review strictly from the prose-stripped diff and clause spec inside `check-runner`, "
+                                  f"then post `/confirm {head_sha[:12]}` or `/object <reason>` with rationale and a fresh test case.\n"
+                                  f"{marker}\n"
+                              )
+                              gh("POST", f"repos/{repo}/issues/{num}/comments", {"body": comment_body})
+                              print(f"[arbiter] Posted reviewer draw comment on PR #{num} (r={round_num}): {rlist}")
 
               # Build mandatory prose-stripped review bundle (G1: strip_prose=True + Tests=2 anchor)
               subprocess.run(
@@ -432,55 +686,12 @@ jobs:
                   check=False,
               )
 
-              # Extract and execute real reviewer fresh cases via sealed runner (NEVER fake passed=true!)
-              fresh_cases_dir = pathlib.Path(f"/tmp/fresh-cases-{num}")
-              shutil.rmtree(fresh_cases_dir, ignore_errors=True)
-              extract_proc = subprocess.run(
-                  [
-                      "python3", "repo/tools/gh_events_to_arbiter.py", "extract-fresh-cases",
-                      "--state", "_ledger/state.json",
-                      "--pr", num,
-                      "--out-dir", str(fresh_cases_dir),
-                  ],
-                  capture_output=True,
-                  text=True,
-                  check=True,
-              )
-              fresh_meta = json.loads(extract_proc.stdout)
-              fresh_results_path = pathlib.Path(f"/tmp/fresh-results-{num}.json")
-              if fresh_results_path.exists():
-                  fresh_results_path.unlink()
-
-              if fresh_meta.get("total_fresh", 0) > 0 and pathlib.Path(sealed_script).is_file():
-                  ensure_pinned_image_pulled()
-                  with tempfile.TemporaryDirectory(prefix=f"arbiter-pr-{num}-") as pr_stage:
-                      subprocess.run(
-                          ["git", "-C", "repo", "worktree", "add", "--detach", pr_stage, head_sha],
-                          check=True,
-                      )
-                      try:
-                          cmd_sealed = [
-                              "python3", sealed_script,
-                              "--lockfile", "repo/check-runner.lock",
-                              "--workspace", pr_stage,
-                              "--fresh-dir", str(fresh_cases_dir),
-                              "--out", str(fresh_results_path),
-                          ]
-                          if sealed_go_pkg:
-                              cmd_sealed.extend(["--go-pkg", sealed_go_pkg])
-                          for ref_path in fresh_meta.get("referenced_paths", []):
-                              cand = pathlib.Path(pr_stage) / ref_path
-                              if cand.is_file():
-                                  cmd_sealed.extend(["--fresh-file", str(cand)])
-                          subprocess.run(cmd_sealed, check=False)
-                      finally:
-                          subprocess.run(["git", "-C", "repo", "worktree", "remove", "--force", pr_stage], check=False)
-
               # Evaluate single `arbiter/ready` gate (fail-closed if fresh cases exist without executed sealed report)
               can_merge_cmd = [
                   arbiter_bin, "can-merge",
                   "--state", "_ledger/state.json",
                   "--repo", "repo",
+                  "--main-ref", "refs/heads/main",
                   "--pr", num,
                   "--head", head_sha,
                   "--base", base_sha,
@@ -530,7 +741,9 @@ jobs:
           reduce_followup(followup_events)
           PY
 
-          # 3. Persist updated append-only ledger branch atomically (rebase retry, fail loudly if all 5 attempts fail)
+          # 3. Persist updated append-only ledger branch atomically (re-reduce on push conflict to prevent state drift: L-1)
+          GIT_AUTH_B64="$(printf 'x-access-token:%s' "${ARBITER_TOKEN}" | base64 -w0)"
+          ARBITER_BIN_ABS="$(readlink -f "${ARBITER_BIN}" 2>/dev/null || echo "${ARBITER_BIN}")"
           (
             cd _ledger
             git config user.name "contribute-sh-arbiter[bot]"
@@ -540,11 +753,32 @@ jobs:
               git commit -m "arbiter: atomic reduce run ${RUN_ID}"
               PUSHED="false"
               for attempt in 1 2 3 4 5; do
-                if git push origin HEAD:ledger; then
+                if git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${GIT_AUTH_B64}" push origin HEAD:ledger; then
                   PUSHED="true"
                   break
                 fi
-                git pull --rebase origin ledger
+                git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${GIT_AUTH_B64}" fetch origin ledger
+                git reset --hard origin/ledger
+                "${ARBITER_BIN_ABS}" reduce \
+                  --ledger ledger.ndjson \
+                  --events /tmp/arbiter_events.json \
+                  --out-ledger ledger.ndjson \
+                  --out-state state.json \
+                  --redraw-hours 6
+                if [ -f /tmp/arbiter_followup_journal.json ]; then
+                  "${ARBITER_BIN_ABS}" reduce \
+                    --ledger ledger.ndjson \
+                    --events /tmp/arbiter_followup_journal.json \
+                    --out-ledger ledger.ndjson \
+                    --out-state state.json \
+                    --redraw-hours 6
+                fi
+                git add ledger.ndjson state.json
+                if git diff --cached --quiet; then
+                  PUSHED="true"
+                  break
+                fi
+                git commit -m "arbiter: atomic reduce run ${RUN_ID} (retry ${attempt})"
               done
               if [ "${PUSHED}" != "true" ]; then
                 echo "ERROR: failed to push updated ledger after 5 attempts" >&2
@@ -559,19 +793,21 @@ jobs:
               export PARENT_SHA="$(git -C repo rev-parse "${MAIN_SHA}^1" 2>/dev/null || true)"
               if [ -n "${PARENT_SHA}" ] && [ -f "_ledger/baselines/${PARENT_SHA}.json" ]; then
                 python3 - <<'PY'
-          import json, os, pathlib, subprocess, urllib.request
+          import base64, json, os, pathlib, subprocess, urllib.parse, urllib.request
 
           repo = os.environ["TARGET_REPO"]
           token = os.environ["ARBITER_TOKEN"]
           main_sha = os.environ["MAIN_SHA"]
           parent_sha = os.environ["PARENT_SHA"]
           automerge = os.environ["ARBITER_AUTOMERGE"].lower() == "true"
+          git_auth_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+          git_auth_args = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {git_auth_b64}"]
 
           cur = json.loads(pathlib.Path(f"_ledger/baselines/{main_sha}.json").read_text(encoding="utf-8")).get("cases", {})
           prev = json.loads(pathlib.Path(f"_ledger/baselines/{parent_sha}.json").read_text(encoding="utf-8")).get("cases", {})
           regressed = sorted(c for c, s in prev.items() if s == "pass" and cur.get(c) != "pass")
           if regressed:
-              print(f"[arbiter] RED MAIN DETECTED on {main_sha[:7]}: regressed cases = {regressed}; opening auto-revert")
+              print(f"[arbiter] RED MAIN DETECTED on {main_sha[:7]}: regressed cases = {regressed}; checking auto-revert")
               pathlib.Path("/tmp/red_main.json").write_text(
                   json.dumps({"main_sha": main_sha, "parent_sha": parent_sha, "regressed": regressed}) + "\n",
                   encoding="utf-8",
@@ -604,43 +840,86 @@ jobs:
                       raise SystemExit(f"ERROR: could not resolve merged PR number for red main commit {main_sha}")
 
                   branch = f"arbiter-revert-{reverted_pr}-{main_sha[:7]}"
-                  subprocess.run(["git", "-C", "repo", "config", "user.name", "contribute-sh-arbiter[bot]"], check=True)
-                  subprocess.run(["git", "-C", "repo", "config", "user.email", "contribute-sh-arbiter[bot]@users.noreply.github.com"], check=True)
-                  subprocess.run(["git", "-C", "repo", "switch", "-c", branch, main_sha], check=True)
-                  parents = subprocess.check_output(["git", "-C", "repo", "rev-list", "--parents", "-n", "1", main_sha], text=True).split()
-                  revert_cmd = ["git", "-C", "repo", "revert", "--no-edit"] + (["-m", "1"] if len(parents) > 2 else []) + [main_sha]
-                  subprocess.run(revert_cmd, check=True)
-                  subprocess.run(["git", "-C", "repo", "push", "origin", branch], check=True)
-                  body = (
-                      f"Issue: #\nUpkeep:\nReverts: #{reverted_pr}\nAgent: arbiter\nModel: deterministic\n\n"
-                      f"Automated Arbiter revert of PR #{reverted_pr} (`{main_sha[:7]}`) after red main baseline regression: {', '.join(regressed)}.\n"
+                  owner = repo.split("/", 1)[0]
+                  existing_req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/pulls?state=open&head={urllib.parse.quote(f'{owner}:{branch}', safe='')}",
+                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
                   )
-                  payload = json.dumps({"title": f"Revert #{reverted_pr} (red main {main_sha[:7]})", "head": branch, "base": "main", "body": body}).encode("utf-8")
-                  req = urllib.request.Request(
-                      f"https://api.github.com/repos/{repo}/pulls",
-                      data=payload,
-                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "Content-Type": "application/json"},
-                      method="POST",
-                  )
-                  with urllib.request.urlopen(req, timeout=30) as resp:
-                      created = json.loads(resp.read().decode("utf-8"))
-                  print(f"[arbiter] Opened auto-revert PR #{created.get('number')} reverting #{reverted_pr} ({main_sha[:7]})")
+                  with urllib.request.urlopen(existing_req, timeout=30) as ex_resp:
+                      existing_rev = json.loads(ex_resp.read().decode("utf-8"))
+                  if existing_rev:
+                      print(f"[arbiter] Auto-revert PR #{existing_rev[0].get('number')} already open for {branch}; skipping duplicate")
+                  else:
+                      subprocess.run(["git", "-C", "repo", "config", "user.name", "contribute-sh-arbiter[bot]"], check=True)
+                      subprocess.run(["git", "-C", "repo", "config", "user.email", "contribute-sh-arbiter[bot]@users.noreply.github.com"], check=True)
+                      subprocess.run(["git", "-C", "repo", "switch", "-c", branch, main_sha], check=True)
+                      parents = subprocess.check_output(["git", "-C", "repo", "rev-list", "--parents", "-n", "1", main_sha], text=True).split()
+                      revert_cmd = ["git", "-C", "repo", "revert", "--no-edit"] + (["-m", "1"] if len(parents) > 2 else []) + [main_sha]
+                      subprocess.run(revert_cmd, check=True)
+                      subprocess.run(["git", "-C", "repo", *git_auth_args, "push", "origin", branch], check=True)
+                      body = (
+                          f"Issue: #\nUpkeep:\nReverts: #{reverted_pr}\nAgent: arbiter\nModel: deterministic\n\n"
+                          f"Automated Arbiter revert of PR #{reverted_pr} (`{main_sha[:7]}`) after red main baseline regression: {', '.join(regressed)}.\n"
+                      )
+                      payload = json.dumps({"title": f"Revert #{reverted_pr} (red main {main_sha[:7]})", "head": branch, "base": "main", "body": body}).encode("utf-8")
+                      req = urllib.request.Request(
+                          f"https://api.github.com/repos/{repo}/pulls",
+                          data=payload,
+                          headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "Content-Type": "application/json"},
+                          method="POST",
+                      )
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          created = json.loads(resp.read().decode("utf-8"))
+                      print(f"[arbiter] Opened auto-revert PR #{created.get('number')} reverting #{reverted_pr} ({main_sha[:7]})")
           PY
               fi
             fi
 
             if [ ! -f /tmp/red_main.json ] && [ -f _ledger/trials.json ]; then
+              # C-1: Never execute repository binaries on the host runner while ARBITER_TOKEN is in memory.
+              # Capture `--version` strictly inside the pinned, networkless, read-only check-runner@sha256 container,
+              # with an executable `/build` tmpfs (GOTMPDIR=/build, TMPDIR=/build) so `go run` / compiled probes work offline.
+              IMAGE_REF="$(awk -F= '/^(IMAGE_REF|CHECK_RUNNER_IMAGE|IMAGE)=/{print $2; exit}' repo/check-runner.lock | tr -d "\"'[:space:]")"
+              BIN_VER_OUT=""
+              if [ -n "${IMAGE_REF}" ]; then
+                docker pull "${IMAGE_REF}" >/dev/null 2>&1 || true
+                BIN_VER_OUT="$(docker run --rm --init \
+                  --network=none \
+                  --read-only \
+                  --cap-drop=ALL \
+                  --security-opt=no-new-privileges \
+                  --pids-limit=256 \
+                  --memory=512m \
+                  --memory-swap=512m \
+                  --cpus=1 \
+                  --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+                  --tmpfs /scratch:rw,noexec,nosuid,size=64m \
+                  --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
+                  --user 10001:10001 \
+                  -e HOME=/scratch \
+                  -e GOCACHE=/build/gocache \
+                  -e GOTMPDIR=/build \
+                  -e TMPDIR=/build \
+                  -e GOPROXY=off \
+                  -e CGO_ENABLED=0 \
+                  -v "$(pwd)/repo:/workspace:ro" \
+                  -w /workspace \
+                  "${IMAGE_REF}" \
+                  -c 'python3 -c "import json, os, pathlib, subprocess, sys; cfg = pathlib.Path(\"/workspace/harness/config.json\"); cmd = json.loads(cfg.read_text()).get(\"command\") if cfg.is_file() else None; cmd = [str(c) for c in cmd] if cmd else [str(p) for p in sorted(pathlib.Path(\"/workspace/bin\").glob(\"*\")) if p.is_file() and os.access(p, os.X_OK)][:1]; sys.exit(1) if not cmd else sys.stdout.write(subprocess.check_output(cmd + [\"--version\"], cwd=\"/workspace\", text=True, timeout=30))"' 2>/dev/null || true)"
+              fi
               if "${ARBITER_BIN}" check-release \
                 --repo repo \
                 --state _ledger/state.json \
                 --trials _ledger/trials.json \
-                --soak-hours 72; then
+                --soak-hours 72 \
+                --no-host-exec \
+                --binary-version-output "${BIN_VER_OUT}"; then
                 TAG="v$(tr -d '[:space:]' < repo/VERSION)"
                 if ! git -C repo rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
                   git -C repo config user.name "contribute-sh-arbiter[bot]"
                   git -C repo config user.email "contribute-sh-arbiter[bot]@users.noreply.github.com"
                   git -C repo tag -a "${TAG}" -m "Automated Arbiter release ${TAG}"
-                  git -C repo push origin "refs/tags/${TAG}"
+                  git -C repo -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${GIT_AUTH_B64}" push origin "refs/tags/${TAG}"
                   echo "[arbiter] Tagged automated release ${TAG}"
                 fi
               fi

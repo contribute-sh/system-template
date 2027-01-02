@@ -793,7 +793,7 @@ class TestGhEventsToArbiter(unittest.TestCase):
             self.assertEqual(p_draw.returncode, 0, p_draw.stderr)
             drawn_ids = [int(r["owner_id"]) for r in json.loads(p_draw.stdout)["reviewers"]]
             self.assertTrue(205 in drawn_ids and all(x not in drawn_ids for x in (202, 203, 204)))
-            (tmp / "redraw.json").write_text(json.dumps([bridge.build_assign_reviewers_event(15, 15, "a" * 40, drawn_ids, now_7h, round_num=plan["round_num"])]), encoding="utf-8")
+            (tmp / "redraw.json").write_text(json.dumps([bridge.build_assign_reviewers_event(15, 15, "a" * 40, drawn_ids, now_7h, redraw_round=plan["round_num"])]), encoding="utf-8")
             p2 = subprocess.run([str(ARBITER_BIN), "reduce", "--ledger", str(ledger_ndjson), "--events", str(tmp / "redraw.json"), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json), "--redraw-hours", "6", "--now", now_7h], capture_output=True, text=True)
             self.assertEqual(p2.returncode, 0, p2.stderr)
             st2 = json.loads(state_json.read_text(encoding="utf-8"))
@@ -859,6 +859,179 @@ class TestGhEventsToArbiter(unittest.TestCase):
         full_rd = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "build", "review_assignments": [{"owner_id": 1, "redrawn": True}, {"owner_id": 2, "redrawn": True}, {"owner_id": 3, "redrawn": True}]})
         part_rd = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "build", "review_assignments": [{"owner_id": 1, "redrawn": False, "model_family": "anthropic"}, {"owner_id": 2, "redrawn": False, "model_family": "anthropic"}, {"owner_id": 3, "redrawn": True}]}, owners={"1": {"owner_id": 1, "model_family": "anthropic"}, "4": {"owner_id": 4, "model_family": "anthropic"}, "5": {"owner_id": 5, "model_family": "openai"}})
         self.assertEqual((full_rd["min_families"], part_rd["min_families"], part_rd["prefer_exclude_ids"]), (2, 1, [1, 4]))
+
+    def test_security_phase0_relay_owner_header_injection_rejected(self) -> None:
+        relay_id = 272759852
+        victim_uid = 8_000_000_001_234
+        attacker_uid = 8_000_000_009_999
+
+        # Valid single Relay-Owner in leading header block -> accepted
+        clean_body = (
+            f"Relay-Owner: {attacker_uid} (attacker)\n"
+            "Issue: #3\nUpkeep:\nReverts: #\nAgent: codex\nModel: gpt-5\n\n"
+            "Summary text here.\n"
+        )
+        self.assertEqual(bridge.parse_relay_pr_owner(clean_body, relay_id, relay_id), (attacker_uid, "relay-attacker"))
+
+        # Duplicate Relay-Owner injected via newline in Agent/Model/Summary -> fails closed (None)!
+        injected_dup = (
+            "Issue: #3\nUpkeep:\nReverts: #\n"
+            f"Agent: codex\nRelay-Owner: {victim_uid} (victim)\n"
+            "Model: gpt-5\n"
+            f"Relay-Owner: {attacker_uid} (attacker)\n"
+        )
+        self.assertIsNone(bridge.parse_relay_pr_owner(injected_dup, relay_id, relay_id))
+
+        # Relay-Owner appearing only after first blank line (in body/summary) -> fails closed (None)!
+        body_only = (
+            "Issue: #3\nUpkeep:\nReverts: #\nAgent: codex\nModel: gpt-5\n\n"
+            f"Relay-Owner: {victim_uid} (victim)\n"
+        )
+        self.assertIsNone(bridge.parse_relay_pr_owner(body_only, relay_id, relay_id))
+
+    def test_security_phase0_auto_calibrate_disabled_by_default(self) -> None:
+        users = [
+            {"id": 555001, "login": "new-contrib", "type": "User", "created_at": "2024-01-01T00:00:00Z"},
+        ]
+        regs = bridge.convert_auto_registrations(users)
+        self.assertEqual(len(regs), 1)
+        self.assertFalse(regs[0]["calibrated"])
+
+    def test_security_phase0_fresh_case_path_validation_and_objection_extraction(self) -> None:
+        self.assertEqual(bridge.is_safe_fresh_case_path("tests/fresh/c01-edge.json"), "tests/fresh/c01-edge.json")
+        self.assertIsNone(bridge.is_safe_fresh_case_path("/etc/passwd"))
+        self.assertIsNone(bridge.is_safe_fresh_case_path("tests/fresh/../../_ledger/state.json"))
+        self.assertIsNone(bridge.is_safe_fresh_case_path("pkg/foo_test.go"))
+        self.assertIsNone(bridge.is_safe_fresh_case_path("tests/fresh/bad\\slash.json"))
+
+        state = {
+            "pull_requests": {
+                "22": {
+                    "confirmations": [
+                        {"comment_id": 1, "fresh_case_path": "/etc/passwd"},
+                        {"comment_id": 2, "fresh_case_path": "tests/fresh/ok.json"},
+                    ],
+                    "objections": [
+                        {
+                            "comment_id": 3,
+                            "status": "open",
+                            "fresh_case": {"id": "obj-1", "args": [], "stdin": "a", "stdout": "b", "exit": 0},
+                        },
+                        {
+                            "comment_id": 4,
+                            "status": "open",
+                            "fresh_case_path": "../escape.json",
+                        },
+                        {
+                            "comment_id": 5,
+                            "status": "dismissed",
+                            "fresh_case": {"id": "ignored-dismissed"},
+                        },
+                    ],
+                }
+            }
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = pathlib.Path(td) / "conf"
+            obj_dir = pathlib.Path(td) / "obj"
+            info = bridge.extract_fresh_cases_for_pr(state, 22, out_dir, objections_out_dir=obj_dir)
+            self.assertEqual(info["referenced_paths"], ["tests/fresh/ok.json"])
+            self.assertEqual(info["invalid_paths"], ["/etc/passwd"])
+            self.assertEqual(len(info["objection_extracted_files"]), 1)
+            self.assertEqual(info["objection_invalid_paths"], ["../escape.json"])
+            self.assertEqual(info["objection_total"], 2)
+
+        ev_base = bridge.build_checks_reported_event(22, 9022, "abc", True, "2026-12-31T00:00:00Z")
+        ev_obj = bridge.build_checks_reported_event(22, 9022, "abc", True, "2026-12-31T00:00:00Z", objection_fresh_cases_verified=True)
+        self.assertNotIn("objection_fresh_cases_verified", ev_base)
+        self.assertTrue(ev_obj["objection_fresh_cases_verified"])
+        self.assertNotEqual(ev_base["comment_id"], ev_obj["comment_id"])
+
+    def test_security_phase1_upkeep_paths_revert_auth_and_check_run_app_id(self) -> None:
+        # H-1 & H-3: .gitmodules, .cargo/**, **/vendor/**, and go.work must classify as upkeep
+        self.assertEqual(self.paths_cfg.classify(".gitmodules"), common.UPKEEP)
+        self.assertEqual(self.paths_cfg.classify(".cargo/config.toml"), common.UPKEEP)
+        self.assertEqual(self.paths_cfg.classify("vendor/evil/a.go"), common.UPKEEP)
+        self.assertEqual(self.paths_cfg.classify("pkg/vendor/evil/a.go"), common.UPKEEP)
+        self.assertEqual(self.paths_cfg.classify("go.work"), common.UPKEEP)
+
+        # H-3: Unprivileged user cannot open a Revert PR
+        state = {
+            "meta": {"stop_holder_owner_id": 42001, "deputy_owner_id": 42002},
+            "pull_requests": {"10": {"changed_files": ["internal/a.go"]}},
+        }
+        pr_rev_stranger = {
+            "number": 99,
+            "body": "Issue: #\nUpkeep:\nReverts: #10\nAgent: codex\nModel: gpt-5\n",
+            "user": {"id": 99999, "login": "stranger"},
+            "changed_files": 1,
+        }
+        ok_s, probs_s, _ = bridge.check_scope_against_paths(
+            self.paths_cfg, pr_rev_stranger, [{"filename": "internal/a.go"}], state=state
+        )
+        self.assertFalse(ok_s)
+        self.assertTrue(any("revert pull request must come from" in p for p in probs_s), probs_s)
+
+        pr_rev_holder = dict(pr_rev_stranger, user={"id": 42001, "login": "holder"})
+        ok_h, probs_h, _ = bridge.check_scope_against_paths(
+            self.paths_cfg, pr_rev_holder, [{"filename": "internal/a.go"}], state=state
+        )
+        self.assertTrue(ok_h, probs_h)
+
+        # H-6: normalize_check_runs filters out spoofed non-GitHub-Actions check runs
+        raw_runs = [
+            {"id": 1, "name": "scope", "status": "completed", "conclusion": "success", "head_sha": "abc", "app": {"id": 15368}},
+            {"id": 2, "name": "build", "status": "completed", "conclusion": "success", "head_sha": "abc", "app": {"id": 99999}},
+            {"id": 3, "name": "issue-tests", "status": "completed", "conclusion": "success", "head_sha": "abc"},
+        ]
+        norm_strict = bridge.normalize_check_runs("abc", raw_runs, require_actions_app=True)
+        self.assertEqual([r["name"] for r in norm_strict["check_runs"]], ["scope"])
+
+        # H-6: arbitrary [bot] opening a revert PR does NOT receive is_arbiter=True
+        bot_pulls = [
+            {
+                "id": 5001,
+                "number": 51,
+                "state": "open",
+                "created_at": "2026-12-31T06:00:00Z",
+                "updated_at": "2026-12-31T06:00:00Z",
+                "body": "Issue: #\nUpkeep:\nReverts: #10\nAgent: bot\nModel: none\n",
+                "user": {"id": 77777, "login": "random-app[bot]", "type": "Bot"},
+                "head": {"sha": "a" * 40},
+                "base": {"sha": "b" * 40},
+            }
+        ]
+        evs = bridge.convert_github_pulls(bot_pulls)
+        self.assertEqual(len(evs), 1)
+        self.assertNotIn("is_arbiter", evs[0])
+
+        # Colliding inline objection case IDs must receive unique filenames and disambiguated case IDs
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            colliding_state = {
+                "pull_requests": {
+                    "7": {
+                        "confirmations": [],
+                        "objections": [
+                            {"comment_id": 1001, "status": "open", "fresh_case": {"id": "regression", "argv": ["--a"]}},
+                            {"comment_id": 1002, "status": "open", "fresh_case": {"id": "regression", "argv": ["--b"]}},
+                        ],
+                    }
+                }
+            }
+            extracted = bridge.extract_fresh_cases_for_pr(colliding_state, 7, tmp / "conf", tmp / "obj")
+            self.assertEqual(extracted["objection_total"], 2)
+            obj_files = [pathlib.Path(p) for p in extracted["objection_extracted_files"]]
+            self.assertEqual(len(set(obj_files)), 2)
+            self.assertTrue(all(f.is_file() for f in obj_files))
+            self.assertEqual(len({json.loads(f.read_text(encoding="utf-8"))["id"] for f in obj_files}), 2)
+
+        # Replacement draw events on the same head_sha must receive distinct deterministic comment_ids
+        ev_r0 = bridge.build_assign_reviewers_event(7, 700, "a" * 40, [101, 102], "2027-01-01T00:00:00Z", redraw_round=0)
+        ev_r1 = bridge.build_assign_reviewers_event(7, 700, "a" * 40, [103], "2027-01-01T07:00:00Z", redraw_round=1)
+        ev_r1_retry = bridge.build_assign_reviewers_event(7, 700, "a" * 40, [103], "2027-01-01T07:05:00Z", redraw_round=1)
+        self.assertNotEqual(ev_r0["comment_id"], ev_r1["comment_id"])
+        self.assertEqual(ev_r1["comment_id"], ev_r1_retry["comment_id"])
 
 
 if __name__ == "__main__":
