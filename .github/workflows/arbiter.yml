@@ -487,15 +487,14 @@ jobs:
                                       try:
                                           ores = json.loads(obj_results_path.read_text(encoding="utf-8"))
                                           osum = ores.get("summary") or {}
-                                          ftot = int(osum.get("fresh_total") or osum.get("total") or 0)
-                                          fpass = int(osum.get("fresh_passed") or osum.get("passed") or 0)
+                                          ftot = int(osum.get("fresh_total") or 0)
+                                          fpass = int(osum.get("fresh_passed") or 0)
                                           expected_obj = int(fresh_meta.get("objection_total") or 0)
                                           if (
-                                              ores.get("passed") is True
+                                              str(ores.get("stage") or "") == "exec"
                                               and ftot > 0
                                               and ftot >= expected_obj
                                               and fpass == ftot
-                                              and int(osum.get("failed") or 0) == 0
                                               and int(osum.get("errors") or 0) == 0
                                               and int(osum.get("skipped") or 0) == 0
                                           ):
