@@ -914,7 +914,7 @@ def compute_pr_redraw_plan(
     return {"needs_draw": True, "is_redraw": True, "needed_count": needed, "exclude_ids": active_ids, "round_num": round_num}
 
 
-def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: str = "", pr_checks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: str = "", pr_checks: list[dict[str, Any]] | None = None, now_utc: dt.datetime | None = None) -> dict[str, Any]:
     """Stateless work router for direct-GitHub contributors: returns the highest-priority next action."""
     st = state if isinstance(state, dict) else {}
     system, owners, issues, prs = st.get("system") or {}, st.get("owners") or {}, st.get("issues") or {}, st.get("pull_requests") or {}
@@ -924,10 +924,8 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
     if rel:
         return {"action": "stop", "stop_loop": True, "reason": f"System released as {rel}", "retry_after_sec": 0, "target": None}
 
-    m2o = st.get("machine_to_owner") or {}
-    oid = int(owner_id or 0)
-    if oid > 0 and str(oid) in m2o:
-        oid = int(m2o[str(oid)])
+    raw_oid = int(owner_id or 0)
+    oid = int((st.get("machine_to_owner") or {}).get(str(raw_oid), raw_oid)) if raw_oid > 0 else 0
     if oid <= 0 and login:
         want = login.strip().lower()
         for k, rec in owners.items():
@@ -935,6 +933,8 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
                 oid = int(rec.get("owner_id") or k)
                 break
     owner_rec = owners.get(str(oid)) if oid > 0 else None
+    lock_dt = parse_iso_utc(str((owner_rec or {}).get("locked_until") or ""))
+    owner_blocked = bool((owner_rec or {}).get("barred")) or (lock_dt is not None and lock_dt > (now_utc or dt.datetime.now(dt.timezone.utc)))
     merged_issues = {int(r.get("number") or k) for k, r in issues.items() if isinstance(r, dict) and str(r.get("status") or "").lower() == "merged"}
     open_prs = sorted((p for p in prs.values() if isinstance(p, dict) and str(p.get("state") or "").lower() == "open"), key=lambda p: int(p.get("number") or 0))
     my_prs = [p for p in open_prs if oid > 0 and int(p.get("author_owner_id") or 0) == oid]
@@ -968,7 +968,7 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
 
     is_cal = bool((owner_rec or {}).get("calibrated") or (owner_rec or {}).get("is_confirmer")) if owner_rec else False
     open_peers = 0
-    if oid > 0 and is_cal and not (owner_rec or {}).get("barred"):
+    if oid > 0 and is_cal and not owner_blocked:
         assigned, confirmable = [], []
         for pr in open_prs:
             if int(pr.get("author_owner_id") or 0) == oid:
@@ -995,7 +995,7 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
             return {"action": "review_pr", "stop_loop": False, "reason": f"Review PR #{pick['pr_number']}.", "retry_after_sec": 15, "target": pick}
 
     duty_bal = int(((owner_rec or {}).get("review_duty") or {}).get("balance") or 0)
-    if claim_num <= 0 and not my_prs:
+    if claim_num <= 0 and not my_prs and not owner_blocked:
         free, clause_authors = [], st.get("clause_test_authors") or {}
         for iss in sorted((i for i in issues.values() if isinstance(i, dict)), key=lambda i: int(i.get("number") or 0)):
             kind = str(iss.get("kind") or iss.get("issue_kind") or "build").lower()
@@ -1010,12 +1010,13 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
         if free:
             return {"action": "claim_issue", "stop_loop": False, "reason": f"{len(free)} ready issue(s) available; claim #{free[0]['issue_number']}.", "retry_after_sec": 15, "target": free[0], "free_issues": free[:10]}
 
-    if oid > 0 and is_cal:
+    if oid > 0 and is_cal and not owner_blocked:
         need_ready = [{"issue_number": i.get("number"), "title": i.get("title") or f"Issue #{i.get('number')}", "kind": i.get("kind") or i.get("issue_kind") or "build"} for i in sorted((x for x in issues.values() if isinstance(x, dict)), key=lambda x: int(x.get("number") or 0)) if str(i.get("status") or "").lower() in ("draft", "open", "reopened") and int(i.get("author_owner_id") or 0) != oid]
         if need_ready:
             return {"action": "ready_issue", "stop_loop": False, "reason": f"Issue #{need_ready[0]['issue_number']} needs /ready verification.", "retry_after_sec": 30, "target": need_ready[0]}
 
-    return {"action": "wait", "stop_loop": False, "reason": f"Waiting on PR #{my_prs[0].get('number')}" if my_prs else "No actionable work right now", "retry_after_sec": 60, "target": {"pr_number": my_prs[0].get("number")} if my_prs else None}
+    wait_reason = f"Owner barred/locked until {(owner_rec or {}).get('locked_until') or 'lifted'}" if owner_blocked else (f"Waiting on PR #{my_prs[0].get('number')}" if my_prs else "No actionable work right now")
+    return {"action": "wait", "stop_loop": False, "reason": wait_reason, "retry_after_sec": 300 if owner_blocked else 60, "target": {"pr_number": my_prs[0].get("number")} if my_prs else None}
 
 
 def build_checks_reported_event(

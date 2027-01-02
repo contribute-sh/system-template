@@ -792,24 +792,19 @@ class TestGhEventsToArbiter(unittest.TestCase):
             p_draw = subprocess.run([str(ARBITER_BIN), "draw", "--state", str(state_json), "--pr", "15", "--seed", "deadbeef", "--count", str(plan["needed_count"]), "--min-families", "1", "--now", now_7h], capture_output=True, text=True)
             self.assertEqual(p_draw.returncode, 0, p_draw.stderr)
             drawn_ids = [int(r["owner_id"]) for r in json.loads(p_draw.stdout)["reviewers"]]
-            self.assertIn(205, drawn_ids)
-            self.assertTrue(all(x not in drawn_ids for x in (202, 203, 204)))
-
+            self.assertTrue(205 in drawn_ids and all(x not in drawn_ids for x in (202, 203, 204)))
             (tmp / "redraw.json").write_text(json.dumps([bridge.build_assign_reviewers_event(15, 15, "a" * 40, drawn_ids, now_7h, round_num=plan["round_num"])]), encoding="utf-8")
             p2 = subprocess.run([str(ARBITER_BIN), "reduce", "--ledger", str(ledger_ndjson), "--events", str(tmp / "redraw.json"), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json), "--redraw-hours", "6", "--now", now_7h], capture_output=True, text=True)
             self.assertEqual(p2.returncode, 0, p2.stderr)
             st2 = json.loads(state_json.read_text(encoding="utf-8"))
             self.assertIn(205, [a["owner_id"] for a in st2["pull_requests"]["15"]["review_assignments"]])
-
             lapse_events = bridge.collect_expired_claim_lapse_events(st2, dt.datetime(2026, 12, 3, 3, 30, tzinfo=dt.timezone.utc))
             self.assertEqual([(e["type"], e["issue_number"]) for e in lapse_events], [("lapse", 5)])
             (tmp / "lapse.json").write_text(json.dumps(lapse_events), encoding="utf-8")
             p3 = subprocess.run([str(ARBITER_BIN), "reduce", "--ledger", str(ledger_ndjson), "--events", str(tmp / "lapse.json"), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json), "--redraw-hours", "6", "--now", "2026-12-03T03:30:00Z"], capture_output=True, text=True)
             self.assertEqual(p3.returncode, 0, p3.stderr)
             st3 = json.loads(state_json.read_text(encoding="utf-8"))
-            self.assertIsNone(st3["issues"]["5"].get("active_claim"))
-            self.assertEqual(st3["issues"]["5"]["status"], "ready")
-            self.assertIsNone(st3["owners"]["201"].get("active_claim_issue"))
+            self.assertTrue(st3["issues"]["5"].get("active_claim") is None and st3["issues"]["5"]["status"] == "ready" and st3["owners"]["201"].get("active_claim_issue") is None)
 
     def test_compute_next_work_priority_order(self) -> None:
         base = {
@@ -849,12 +844,14 @@ class TestGhEventsToArbiter(unittest.TestCase):
         excl = json.loads(json.dumps(free)); excl["issues"]["5"].update({"clauses": ["C05"], "test_author_owner_ids": []}); excl["clause_test_authors"] = {"C05": [201]}
         self.assertEqual(bridge.compute_next_work(excl, owner_id=201)["action"], "ready_issue")
         p_pipe = subprocess.run(["bash", "-c", f'python3 "{bridge.__file__}" next-work --state <(echo \'{{"system":{{"stopped":true}}}}\')'], capture_output=True, text=True)
-        self.assertEqual(p_pipe.returncode, 0, p_pipe.stderr)
-        self.assertTrue(json.loads(p_pipe.stdout)["stop_loop"])
+        self.assertTrue(p_pipe.returncode == 0 and json.loads(p_pipe.stdout)["stop_loop"], p_pipe.stderr)
         objd = json.loads(json.dumps(waiting)); objd["pull_requests"]["11"]["objections"] = [{"owner_id": 201, "head_sha": "def", "status": "open"}]
         self.assertEqual(bridge.compute_next_work(objd, owner_id=201)["action"], "ready_issue")
         objd["pull_requests"]["11"]["head_sha"] = "def2"
         self.assertEqual(bridge.compute_next_work(objd, owner_id=201)["action"], "review_pr")
+        lk = json.loads(json.dumps(free)); lk["owners"]["201"]["locked_until"] = "2027-01-10T00:00:00Z"
+        self.assertEqual(bridge.compute_next_work(lk, owner_id=201, now_utc=bridge.dt.datetime(2027, 1, 1, tzinfo=bridge.dt.timezone.utc))["action"], "wait")
+        self.assertEqual(bridge.compute_next_work(lk, owner_id=201, now_utc=bridge.dt.datetime(2027, 1, 11, tzinfo=bridge.dt.timezone.utc))["action"], "claim_issue")
 
 
 if __name__ == "__main__":
