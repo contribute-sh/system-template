@@ -6,7 +6,7 @@ name: PR Checks
 #   `contribute-sh/check-runner` (ZERO PR code).
 # - All 4 downstream checks (`build`, `issue-tests`, `no-regressions`, `size-and-format`) have
 #   ZERO job-level `if:` skip conditions across shape, build, upkeep, revert, and amendment.
-# - Stage-0 G3 `arbiter check-stubs` runs BEFORE container execution using pinned `contribute-sh/arbiter@v1.1.0`.
+# - Stage-0 G3 `arbiter check-stubs` runs BEFORE container execution using pinned `contribute-sh/arbiter@v1.1.2`.
 # - Untrusted PR code runs strictly inside pinned `check-runner@sha256` from `check-runner.lock`
 #   via `_check-runner/scripts/run_check_runner.sh` and `_check-runner/scripts/run_sealed_cases.py`
 #   (expected outputs never mounted in container).
@@ -44,11 +44,11 @@ jobs:
           path: _ledger
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.0
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.0
+          ref: v1.0.2
           path: _check-runner
           persist-credentials: false
 
@@ -107,6 +107,12 @@ jobs:
           mkdir -p /tmp/trusted_baseline/tools
           cp base_repo/tools/common.py /tmp/trusted_baseline/tools/common.py
           cp base_repo/tools/gh_events_to_arbiter.py /tmp/trusted_baseline/tools/gh_events_to_arbiter.py
+          if [ -f base_repo/tools/format_check.py ]; then
+            cp base_repo/tools/format_check.py /tmp/trusted_baseline/tools/format_check.py
+          fi
+          if [ -f base_repo/harness/config.json ]; then
+            cp base_repo/harness/config.json /tmp/trusted_baseline/harness-config.json
+          fi
           if [ -d base_repo/tests/manifest.d ]; then
             cp -r base_repo/tests/manifest.d /tmp/trusted_baseline/main-manifest.d
           fi
@@ -126,31 +132,25 @@ jobs:
           else
             echo "BASELINE_COMPUTE_CLEAN=true"
             docker pull "${IMAGE_REF}"
+            if [ ! -f "${RUN_SEALED_CASES}" ]; then
+              echo "ERROR (H-5): required sealed runner script missing: ${RUN_SEALED_CASES}" >&2
+              exit 1
+            fi
             GO_PKG_ARGS=()
             if [ -n "${SEALED_GO_PKG}" ]; then
               GO_PKG_ARGS=(--go-pkg "${SEALED_GO_PKG}")
             fi
-            if [ -f "${RUN_SEALED_CASES}" ]; then
-              python3 "${RUN_SEALED_CASES}" \
-                --lockfile /tmp/trusted_baseline/check-runner.lock \
-                --workspace base_repo \
-                "${GO_PKG_ARGS[@]}" \
-                --record-baseline \
-                --out /tmp/trusted_baseline/baseline.json
-            else
-              docker run --rm --init \
-                --network=none --read-only --cap-drop=ALL \
-                --security-opt=no-new-privileges --pids-limit=256 \
-                --memory=512m --memory-swap=512m --cpus=1 \
-                --tmpfs /tmp:rw,noexec,nosuid,size=128m \
-                --tmpfs /scratch:rw,noexec,nosuid,size=64m \
-                --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
-                --user 10001:10001 \
-                -e HOME=/scratch -e GOCACHE=/build/gocache -e GOTMPDIR=/build -e GOPROXY=off -e CGO_ENABLED=0 \
-                -v "${PWD}/base_repo:/workspace:ro" -w /workspace \
-                "${IMAGE_REF}" \
-                -c 'python3 harness/run.py' > /tmp/trusted_baseline/baseline.json
+            CFG_ARGS=()
+            if [ -f /tmp/trusted_baseline/harness-config.json ]; then
+              CFG_ARGS=(--config /tmp/trusted_baseline/harness-config.json)
             fi
+            python3 "${RUN_SEALED_CASES}" \
+              --lockfile /tmp/trusted_baseline/check-runner.lock \
+              --workspace base_repo \
+              "${CFG_ARGS[@]}" \
+              "${GO_PKG_ARGS[@]}" \
+              --record-baseline \
+              --out /tmp/trusted_baseline/baseline.json
           fi
 
       - name: Upload trusted baseline artifact
@@ -171,19 +171,19 @@ jobs:
           path: repo
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/arbiter@v1.1.0
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/arbiter
-          ref: v1.1.0
+          ref: v1.1.2
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.0
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.0
+          ref: v1.0.2
           path: _check-runner
           persist-credentials: false
 
@@ -193,11 +193,14 @@ jobs:
           go-version: "1.24"
           cache: false
 
-      - name: Build pinned arbiter binary offline
+      - name: Build pinned arbiter and Stage-0 Go AST checker offline
         run: |
           set -euo pipefail
           mkdir -p _arbiter/bin
           (cd _arbiter && CGO_ENABLED=0 GOPROXY=off go build -trimpath -o bin/arbiter ./cmd/arbiter)
+          CGO_ENABLED=0 GOPROXY=off go build -trimpath -buildvcs=false \
+            -o _check-runner/runner/go_ast_check \
+            _check-runner/runner/go_ast_check.go
 
       - name: Download trusted baseline and pinned check-runner reference
         uses: actions/download-artifact@v4
@@ -205,7 +208,7 @@ jobs:
           name: trusted-baseline
           path: /tmp/trusted_baseline
 
-      - name: Stage-0 G3 check-stubs and offline build inside pinned check-runner@sha256
+      - name: Stage-0 G3 check-stubs, static gate, and offline build inside pinned check-runner@sha256
         env:
           ARBITER_BIN: ${{ vars.ARBITER_BIN || vars.CLERK_BIN || '_arbiter/bin/arbiter' }}
           RUN_CHECK_RUNNER: ${{ vars.RUN_CHECK_RUNNER_SCRIPT || '_check-runner/scripts/run_check_runner.sh' }}
@@ -214,6 +217,7 @@ jobs:
           if [ -x "${ARBITER_BIN}" ] || command -v "${ARBITER_BIN}" >/dev/null 2>&1; then
             "${ARBITER_BIN}" check-stubs --dir repo
           fi
+          python3 _check-runner/runner/stage0_gate.py --workspace "${PWD}/repo"
 
           IMAGE_REF="$(cat /tmp/trusted_baseline/check-runner.ref)"
           docker pull "${IMAGE_REF}"
@@ -251,19 +255,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/arbiter@v1.1.0
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/arbiter
-          ref: v1.1.0
+          ref: v1.1.2
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.0
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.0
+          ref: v1.0.2
           path: _check-runner
           persist-credentials: false
 
@@ -300,6 +304,10 @@ jobs:
           if [ -x "${ARBITER_BIN}" ] || command -v "${ARBITER_BIN}" >/dev/null 2>&1; then
             "${ARBITER_BIN}" check-stubs --dir repo
           fi
+          if [ ! -f "${RUN_SEALED_CASES}" ]; then
+            echo "ERROR (H-5): required sealed runner script missing: ${RUN_SEALED_CASES}" >&2
+            exit 1
+          fi
 
           IMAGE_REF="$(cat /tmp/trusted_baseline/check-runner.ref)"
           docker pull "${IMAGE_REF}"
@@ -308,6 +316,10 @@ jobs:
           if [ -n "${SEALED_GO_PKG}" ]; then
             GO_PKG_ARGS=(--go-pkg "${SEALED_GO_PKG}")
           fi
+          CFG_ARGS=()
+          if [ -f /tmp/trusted_baseline/harness-config.json ]; then
+            CFG_ARGS=(--config /tmp/trusted_baseline/harness-config.json)
+          fi
 
           printf '%s\n' "${PR_BODY}" > /tmp/pr_body.txt
           git -C repo diff --name-only "${BASE_SHA}...HEAD" > /tmp/pr_changed_files.txt || true
@@ -315,46 +327,32 @@ jobs:
           # 1. Host-driven sealed black-box cases (container NEVER mounts tests/cases or tests/fresh!)
           #    Run with --record-baseline so all cases execute with 0 skips, then enforce strict Shape vs Build
           #    PR rules via the trusted main-pinned gh_events_to_arbiter.py (NEVER PR tools/).
-          if [ -f "${RUN_SEALED_CASES}" ]; then
-            FRESH_ARGS=()
-            if [ -d "${PWD}/repo/tests/fresh" ]; then
-              FRESH_ARGS=(--fresh-dir "${PWD}/repo/tests/fresh")
-            fi
-            python3 "${RUN_SEALED_CASES}" \
-              --lockfile /tmp/trusted_baseline/check-runner.lock \
-              --workspace "${PWD}/repo" \
-              "${FRESH_ARGS[@]}" \
-              "${GO_PKG_ARGS[@]}" \
-              --record-baseline \
-              --out /tmp/pr-sealed.json
-
-            STATE_ARGS=()
-            if [ -f /tmp/trusted_baseline/state.json ]; then
-              STATE_ARGS=(--state /tmp/trusted_baseline/state.json)
-            fi
-            python3 /tmp/trusted_baseline/tools/gh_events_to_arbiter.py evaluate-sealed-checks \
-              --sealed-report /tmp/pr-sealed.json \
-              --baseline /tmp/trusted_baseline/baseline.json \
-              --pr-body-file /tmp/pr_body.txt \
-              "${STATE_ARGS[@]}" \
-              --paths /tmp/trusted_baseline/paths.json \
-              --changed-files-file /tmp/pr_changed_files.txt
-          else
-            docker run --rm --init \
-              --network=none --read-only --cap-drop=ALL \
-              --security-opt=no-new-privileges --pids-limit=256 \
-              --memory=512m --memory-swap=512m --cpus=1 \
-              --tmpfs /tmp:rw,noexec,nosuid,size=128m \
-              --tmpfs /scratch:rw,noexec,nosuid,size=64m \
-              --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
-              --user 10001:10001 \
-              -e HOME=/scratch -e GOCACHE=/build/gocache -e GOTMPDIR=/build -e GOPROXY=off -e CGO_ENABLED=0 \
-              -v "${PWD}/repo:/workspace:ro" -w /workspace \
-              "${IMAGE_REF}" \
-              -c 'python3 harness/run.py' > /tmp/pr-sealed.json
+          FRESH_ARGS=()
+          if [ -d "${PWD}/repo/tests/fresh" ]; then
+            FRESH_ARGS=(--fresh-dir "${PWD}/repo/tests/fresh")
           fi
+          python3 "${RUN_SEALED_CASES}" \
+            --lockfile /tmp/trusted_baseline/check-runner.lock \
+            --workspace "${PWD}/repo" \
+            "${CFG_ARGS[@]}" \
+            "${FRESH_ARGS[@]}" \
+            "${GO_PKG_ARGS[@]}" \
+            --record-baseline \
+            --out /tmp/pr-sealed.json
 
-          # 2. Go tests inside pinned check-runner@sha256 with G8 failure-first summary
+          STATE_ARGS=()
+          if [ -f /tmp/trusted_baseline/state.json ]; then
+            STATE_ARGS=(--state /tmp/trusted_baseline/state.json)
+          fi
+          python3 /tmp/trusted_baseline/tools/gh_events_to_arbiter.py evaluate-sealed-checks \
+            --sealed-report /tmp/pr-sealed.json \
+            --baseline /tmp/trusted_baseline/baseline.json \
+            --pr-body-file /tmp/pr_body.txt \
+            "${STATE_ARGS[@]}" \
+            --paths /tmp/trusted_baseline/paths.json \
+            --changed-files-file /tmp/pr_changed_files.txt
+
+          # 2. Go tests inside pinned check-runner@sha256 with G8 failure-first summary (runs strictly AFTER Stage-0 passed)
           set +e
           docker run --rm --init \
             --network=none --read-only --cap-drop=ALL \
@@ -388,19 +386,19 @@ jobs:
           path: repo
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/arbiter@v1.1.0
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/arbiter
-          ref: v1.1.0
+          ref: v1.1.2
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.0
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.0
+          ref: v1.0.2
           path: _check-runner
           persist-credentials: false
 
@@ -427,6 +425,7 @@ jobs:
 
       - name: Stage-0 G3 check-stubs, sealed regression check, and exact revert delta
         env:
+          PR_BODY: ${{ github.event.pull_request.body }}
           ARBITER_BIN: ${{ vars.ARBITER_BIN || vars.CLERK_BIN || '_arbiter/bin/arbiter' }}
           RUN_SEALED_CASES: ${{ vars.RUN_SEALED_CASES_SCRIPT || '_check-runner/scripts/run_sealed_cases.py' }}
           SEALED_GO_PKG: ${{ vars.SEALED_GO_PKG || '' }}
@@ -434,6 +433,10 @@ jobs:
           set -euo pipefail
           if [ -x "${ARBITER_BIN}" ] || command -v "${ARBITER_BIN}" >/dev/null 2>&1; then
             "${ARBITER_BIN}" check-stubs --dir repo
+          fi
+          if [ ! -f "${RUN_SEALED_CASES}" ]; then
+            echo "ERROR (H-5): required sealed runner script missing: ${RUN_SEALED_CASES}" >&2
+            exit 1
           fi
 
           IMAGE_REF="$(cat /tmp/trusted_baseline/check-runner.ref)"
@@ -443,49 +446,76 @@ jobs:
           if [ -n "${SEALED_GO_PKG}" ]; then
             GO_PKG_ARGS=(--go-pkg "${SEALED_GO_PKG}")
           fi
-
-          if [ -f "${RUN_SEALED_CASES}" ]; then
-            python3 "${RUN_SEALED_CASES}" \
-              --lockfile /tmp/trusted_baseline/check-runner.lock \
-              --workspace "${PWD}/repo" \
-              "${GO_PKG_ARGS[@]}" \
-              --record-baseline \
-              --out /tmp/pr-noreg.json
-          else
-            docker run --rm --init \
-              --network=none --read-only --cap-drop=ALL \
-              --security-opt=no-new-privileges --pids-limit=256 \
-              --memory=512m --memory-swap=512m --cpus=1 \
-              --tmpfs /tmp:rw,noexec,nosuid,size=128m \
-              --tmpfs /scratch:rw,noexec,nosuid,size=64m \
-              --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
-              --user 10001:10001 \
-              -e HOME=/scratch -e GOCACHE=/build/gocache -e GOTMPDIR=/build -e GOPROXY=off -e CGO_ENABLED=0 \
-              -v "${PWD}/repo:/workspace:ro" -w /workspace \
-              "${IMAGE_REF}" \
-              -c 'python3 harness/run.py' > /tmp/pr-noreg.json
+          CFG_ARGS=()
+          if [ -f /tmp/trusted_baseline/harness-config.json ]; then
+            CFG_ARGS=(--config /tmp/trusted_baseline/harness-config.json)
           fi
 
-          # Enforce zero skips and monotonic non-regression against trusted main baseline
+          python3 "${RUN_SEALED_CASES}" \
+            --lockfile /tmp/trusted_baseline/check-runner.lock \
+            --workspace "${PWD}/repo" \
+            "${CFG_ARGS[@]}" \
+            "${GO_PKG_ARGS[@]}" \
+            --record-baseline \
+            --out /tmp/pr-noreg.json
+
+          # Enforce zero skips and monotonic non-regression against trusted main baseline,
+          # applying exact revert delta `(baselines[M] \ baselines[M^1]) ∩ current_main` for verified Reverts (M-3)
           python3 - <<'PY'
-          import json, pathlib, sys
+          import json, os, pathlib, re, sys
+
           base = json.loads(pathlib.Path("/tmp/trusted_baseline/baseline.json").read_text(encoding="utf-8"))
           here = json.loads(pathlib.Path("/tmp/pr-noreg.json").read_text(encoding="utf-8"))
           base_cases = base.get("cases", {})
           here_cases = here.get("cases", {})
+
+          allowed_revert_fails = set()
+          allowed_removed = set()
+          pr_body = re.sub(r"<!--.*?-->", "", os.environ.get("PR_BODY", ""), flags=re.S)
+          m_rev = re.search(r"(?im)^[ \t]*Reverts[ \t]*:[ \t]*#?(\d+)[ \t]*$", pr_body)
+          state_path = pathlib.Path("/tmp/trusted_baseline/state.json")
+          baselines_dir = pathlib.Path("/tmp/trusted_baseline/baselines")
+          if m_rev and state_path.is_file() and baselines_dir.is_dir():
+              reverted_pr = m_rev.group(1)
+              st = json.loads(state_path.read_text(encoding="utf-8"))
+              target = (st.get("pull_requests") or {}).get(reverted_pr) or {}
+              mrec = target.get("merge_record") or {}
+              merge_sha = str(mrec.get("merge_commit_sha") or "").strip()
+              base_sha = str(mrec.get("base_sha") or "").strip()
+              if merge_sha and base_sha:
+                  m_file = baselines_dir / f"{merge_sha}.json"
+                  p_file = baselines_dir / f"{base_sha}.json"
+                  if m_file.is_file() and p_file.is_file():
+                      m_cases = json.loads(m_file.read_text(encoding="utf-8")).get("cases", {})
+                      p_cases = json.loads(p_file.read_text(encoding="utf-8")).get("cases", {})
+                      for cid, st_m in m_cases.items():
+                          if st_m == "pass" and p_cases.get(cid) != "pass" and base_cases.get(cid) == "pass":
+                              allowed_revert_fails.add(cid)
+                          if cid not in p_cases:
+                              allowed_removed.add(cid)
+              for added_t in mrec.get("added_tests") or []:
+                  allowed_removed.add(str(added_t))
+
           failures = []
           for cid, status in sorted(base_cases.items()):
               got = here_cases.get(cid)
               if got not in ("pass", "fail"):
+                  if cid in allowed_removed:
+                      continue
                   failures.append(f"MISSING_OR_SKIPPED: {cid} (got={got!r})")
               elif status == "pass" and got != "pass":
+                  if cid in allowed_revert_fails:
+                      continue
                   failures.append(f"REGRESSION: {cid} (main=pass -> pr={got})")
           if failures:
               print("NO-REGRESSIONS FAILED (G8 failure-first):")
               for f in failures:
                   print(f"  - {f}")
               sys.exit(1)
-          print(f"[no-regressions] PASS ({len(here_cases)} cases verified, 0 regressions, 0 skips)")
+          print(
+              f"[no-regressions] PASS ({len(here_cases)} cases verified, 0 regressions, 0 skips, "
+              f"revert_delta_exempt={len(allowed_revert_fails)})"
+          )
           PY
 
   size-and-format:
@@ -501,25 +531,36 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/arbiter@v1.1.0
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.2
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/arbiter
-          ref: v1.1.0
+          ref: v1.1.2
           path: _arbiter
           persist-credentials: false
 
-      - name: Set up Go 1.24 for offline Arbiter build
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
+        uses: actions/checkout@v4
+        with:
+          repository: contribute-sh/check-runner
+          ref: v1.0.2
+          path: _check-runner
+          persist-credentials: false
+
+      - name: Set up Go 1.24 for offline Arbiter and Stage-0 AST checker build
         uses: actions/setup-go@v5
         with:
           go-version: "1.24"
           cache: false
 
-      - name: Build pinned arbiter binary offline
+      - name: Build pinned arbiter and Stage-0 Go AST checker offline
         run: |
           set -euo pipefail
           mkdir -p _arbiter/bin
           (cd _arbiter && CGO_ENABLED=0 GOPROXY=off go build -trimpath -o bin/arbiter ./cmd/arbiter)
+          CGO_ENABLED=0 GOPROXY=off go build -trimpath -buildvcs=false \
+            -o _check-runner/runner/go_ast_check \
+            _check-runner/runner/go_ast_check.go
 
       - name: Download trusted baseline and pinned check-runner reference
         uses: actions/download-artifact@v4
@@ -527,16 +568,19 @@ jobs:
           name: trusted-baseline
           path: /tmp/trusted_baseline
 
-      - name: Stage-0 G3 check-stubs, gofmt, go vet, format check, and LOC cap inside pinned check-runner@sha256
+      - name: Stage-0 G3 check-stubs, static gate, gofmt, go vet, trusted format check, and LOC cap inside pinned check-runner@sha256
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+          PR_AUTHOR_LOGIN: ${{ github.event.pull_request.user.login }}
           ARBITER_BIN: ${{ vars.ARBITER_BIN || vars.CLERK_BIN || '_arbiter/bin/arbiter' }}
         run: |
           set -euo pipefail
           if [ -x "${ARBITER_BIN}" ] || command -v "${ARBITER_BIN}" >/dev/null 2>&1; then
             "${ARBITER_BIN}" check-stubs --dir repo
           fi
+          python3 _check-runner/runner/stage0_gate.py --workspace "${PWD}/repo"
 
           IMAGE_REF="$(cat /tmp/trusted_baseline/check-runner.ref)"
           docker pull "${IMAGE_REF}"
@@ -557,6 +601,13 @@ jobs:
             exit 1
           fi
 
+          # M-1: Mount main-pinned format_check.py read-only from trusted baseline (NEVER execute PR tools/format_check.py!)
+          FMT_MOUNT=()
+          FMT_CMD='go vet ./...'
+          if [ -f /tmp/trusted_baseline/tools/format_check.py ]; then
+            FMT_MOUNT=(-v "/tmp/trusted_baseline/tools/format_check.py:/trusted/format_check.py:ro")
+            FMT_CMD='go vet ./... && python3 /trusted/format_check.py'
+          fi
           docker run --rm --init \
             --network=none --read-only --cap-drop=ALL \
             --security-opt=no-new-privileges --pids-limit=256 \
@@ -566,18 +617,34 @@ jobs:
             --tmpfs /build:rw,exec,nosuid,nodev,size=256m \
             --user 10001:10001 \
             -e HOME=/scratch -e GOCACHE=/build/gocache -e GOTMPDIR=/build -e GOPROXY=off -e CGO_ENABLED=0 \
-            -v "${PWD}/repo:/workspace:ro" -w /workspace \
+            -v "${PWD}/repo:/workspace:ro" "${FMT_MOUNT[@]}" -w /workspace \
             "${IMAGE_REF}" \
-            -c 'go vet ./... && python3 tools/format_check.py'
+            -c "${FMT_CMD}"
 
-          # Enforce 400-line LOC cap (waived for Reverts) and zero binary files strictly from git diff --numstat
+          # Enforce 400-line LOC cap (waived ONLY for authorized Reverts) and zero binary files strictly from git diff --numstat
           # against main-pinned /tmp/trusted_baseline/paths.json (NEVER execute PR tools/checks.py on host!)
           python3 - <<'PY'
           import json, os, pathlib, re, subprocess, sys
 
           base_sha = os.environ["BASE_SHA"]
           pr_body = re.sub(r"<!--.*?-->", "", os.environ.get("PR_BODY", ""), flags=re.S)
-          is_revert = bool(re.search(r"(?im)^[ \t]*Reverts[ \t]*:[ \t]*#?\d+[ \t]*$", pr_body))
+          has_revert_header = bool(re.search(r"(?im)^[ \t]*Reverts[ \t]*:[ \t]*#?\d+[ \t]*$", pr_body))
+          is_revert = False
+          if has_revert_header:
+              state_path = pathlib.Path("/tmp/trusted_baseline/state.json")
+              if state_path.is_file():
+                  st = json.loads(state_path.read_text(encoding="utf-8"))
+                  meta = st.get("meta") or {}
+                  priv = {
+                      int(meta.get("stop_holder_owner_id") or meta.get("steward_owner_id") or 0),
+                      int(meta.get("deputy_owner_id") or 0),
+                  } - {0}
+                  author_id = int(os.environ.get("PR_AUTHOR_ID") or "0")
+                  author_login = os.environ.get("PR_AUTHOR_LOGIN", "").strip().lower()
+                  is_arbiter_bot = author_login in ("contribute-sh-arbiter[bot]", "contribute-sh-clerk[bot]")
+                  is_revert = (not priv) or (author_id in priv) or is_arbiter_bot
+              else:
+                  is_revert = True
           paths_cfg = json.loads(pathlib.Path("/tmp/trusted_baseline/paths.json").read_text(encoding="utf-8"))
           uncounted = paths_cfg.get("uncounted", [])
 

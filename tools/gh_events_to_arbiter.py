@@ -910,18 +910,19 @@ def compute_pr_redraw_plan(
     needed = max(0, target_panel_size - len(active_ids))
     if (redrawn_count == 0 and not pr_pending) or needed <= 0:
         return {**noop, "exclude_ids": active_ids}
-    round_num = max(redrawn_count, int(pr_rec.get("redraw_count") or 0), len(pr_pending), 1)
+    round_num = max(len(assignments), redrawn_count, int(pr_rec.get("redraw_count") or 0), len(pr_pending), 1)
     return {"needs_draw": True, "is_redraw": True, "needed_count": needed, "exclude_ids": active_ids, "round_num": round_num}
 
 
-def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: str = "") -> dict[str, Any]:
+def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: str = "", pr_checks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Stateless work router for direct-GitHub contributors: returns the highest-priority next action."""
     st = state if isinstance(state, dict) else {}
     system, owners, issues, prs = st.get("system") or {}, st.get("owners") or {}, st.get("issues") or {}, st.get("pull_requests") or {}
     if system.get("stopped"):
         return {"action": "stop", "stop_loop": True, "reason": str(system.get("stopped_reason") or "System halted by /stop"), "retry_after_sec": 0, "target": None}
-    if system.get("released_tag"):
-        return {"action": "stop", "stop_loop": True, "reason": f"System released as {system.get('released_tag')}", "retry_after_sec": 0, "target": None}
+    rel = (st.get("meta") or {}).get("version_tag") or system.get("released_tag")
+    if rel:
+        return {"action": "stop", "stop_loop": True, "reason": f"System released as {rel}", "retry_after_sec": 0, "target": None}
 
     oid = int(owner_id or 0)
     if oid <= 0 and login:
@@ -939,6 +940,23 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
         objs = [o for o in (pr.get("objections") or []) if isinstance(o, dict) and str(o.get("status") or "open").lower() == "open" and not o.get("resolved")]
         if objs:
             return {"action": "fix_objection", "stop_loop": False, "reason": f"PR #{pr.get('number')} has {len(objs)} open objection(s).", "retry_after_sec": 15, "target": {"pr_number": pr.get("number"), "head_sha": pr.get("head_sha"), "objections": objs}}
+
+    live_by_num = {int(c.get("number") or 0): c for c in (pr_checks or []) if isinstance(c, dict) and int(c.get("number") or 0) > 0}
+    for num in sorted({int(p.get("number") or 0) for p in my_prs} | set(live_by_num)):
+        pr = next((p for p in my_prs if int(p.get("number") or 0) == num), {})
+        live = live_by_num.get(num) or {}
+        head = str(live.get("headRefOid") or pr.get("head_sha") or "")
+        rollup = [c for c in (live.get("statusCheckRollup") or []) if isinstance(c, dict)]
+        failed = [
+            str(c.get("name") or c.get("context") or "check") for c in rollup
+            if (str(c.get("status") or "").upper() == "COMPLETED" and str(c.get("conclusion") or "").upper() not in ("", "SUCCESS", "NEUTRAL", "SKIPPED", "ACTION_REQUIRED"))
+            or str(c.get("state") or "").upper() in ("FAILURE", "ERROR")
+        ]
+        if failed or (not rollup and pr.get("checks_green") is False and pr.get("checks_head_sha") and pr.get("checks_head_sha") == head):
+            return {"action": "fix_ci", "stop_loop": False, "reason": f"PR #{num} has failing check(s).", "retry_after_sec": 15, "target": {"pr_number": num, "head_sha": head, "failed_checks": failed or ["checks_red"]}}
+        mstate = str(live.get("mergeStateStatus") or "").upper()
+        if mstate in ("DIRTY", "BEHIND"):
+            return {"action": "rebase_pr", "stop_loop": False, "reason": f"PR #{num} is {mstate.lower()} against main; rebase and push.", "retry_after_sec": 15, "target": {"pr_number": num, "head_sha": head, "merge_state": mstate.lower()}}
 
     claim_num = int((owner_rec or {}).get("active_claim_issue") or 0)
     if claim_num > 0 and not any(int(p.get("issue_number") or 0) == claim_num for p in my_prs):
@@ -1424,7 +1442,8 @@ def cmd_resolve_reverted_pr(args: argparse.Namespace) -> int:
 
 def cmd_next_work(args: argparse.Namespace) -> int:
     state = json.loads(pathlib.Path(args.state).read_text(encoding="utf-8")) if args.state and pathlib.Path(args.state).is_file() else {}
-    res = compute_next_work(state, owner_id=args.owner_id, login=args.login or "")
+    pr_checks = json.loads(pathlib.Path(args.pr_checks).read_text(encoding="utf-8")) if getattr(args, "pr_checks", "") and pathlib.Path(args.pr_checks).is_file() else None
+    res = compute_next_work(state, owner_id=args.owner_id, login=args.login or "", pr_checks=pr_checks if isinstance(pr_checks, list) else None)
     text = json.dumps(res, indent=2) + "\n"
     if args.out:
         pathlib.Path(args.out).write_text(text, encoding="utf-8")
@@ -1498,6 +1517,7 @@ def main(argv: list[str] | None = None) -> int:
     p_next.add_argument("--state", required=True)
     p_next.add_argument("--owner-id", type=int, default=0)
     p_next.add_argument("--login", default="")
+    p_next.add_argument("--pr-checks", default="")
     p_next.add_argument("--out", default="")
     p_next.set_defaults(func=cmd_next_work)
 

@@ -834,6 +834,16 @@ class TestGhEventsToArbiter(unittest.TestCase):
         self.assertEqual(bridge.compute_next_work(free, owner_id=201)["action"], "claim_issue")
         stopped = json.loads(json.dumps(base)); stopped["system"]["stopped"] = True
         self.assertTrue(bridge.compute_next_work(stopped, owner_id=201)["stop_loop"])
+        released = json.loads(json.dumps(base)); released["meta"] = {"version_tag": "v1.0.0"}
+        self.assertTrue(bridge.compute_next_work(released, owner_id=201)["stop_loop"])
+        red_ci = json.loads(json.dumps(waiting)); red_ci["pull_requests"]["10"].update({"checks_green": False, "checks_head_sha": "abc"})
+        self.assertEqual(bridge.compute_next_work(red_ci, owner_id=201)["action"], "fix_ci")
+        self.assertEqual(bridge.compute_next_work(waiting, owner_id=201, pr_checks=[{"number": 10, "headRefOid": "abc", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "FAILURE"}]}])["action"], "fix_ci")
+        self.assertEqual(bridge.compute_next_work(waiting, owner_id=201, pr_checks=[{"number": 10, "headRefOid": "abc", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}], "mergeStateStatus": "DIRTY"}])["action"], "rebase_pr")
+        p1 = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "build", "review_assignments": [{"owner_id": 1, "redrawn": True}, {"owner_id": 2, "redrawn": True}, {"owner_id": 3, "redrawn": False}]})
+        p2 = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "build", "review_assignments": [{"owner_id": 1, "redrawn": True}, {"owner_id": 2, "redrawn": True}, {"owner_id": 3, "redrawn": False}, {"owner_id": 4, "redrawn": False}]})
+        self.assertLess(p1["round_num"], p2["round_num"])
+        self.assertNotEqual(bridge.build_assign_reviewers_event(15, 15, "h", [4], "2026-12-01T00:00:00Z", p1["round_num"])["comment_id"], bridge.build_assign_reviewers_event(15, 15, "h", [5], "2026-12-01T00:00:00Z", p2["round_num"])["comment_id"])
 
 
 if __name__ == "__main__":

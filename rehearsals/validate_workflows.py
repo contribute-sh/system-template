@@ -292,7 +292,8 @@ def main() -> int:
             if cs_idx < 0 or (dr_idx >= 0 and cs_idx > dr_idx):
                 fail(errors, f"pr-checks.yml:{jname}: must run G3 `check-stubs` BEFORE `docker run`")
             dblocks = extract_docker_run_blocks(jbody)
-            if not dblocks:
+            uses_sealed_runner = "RUN_SEALED_CASES" in jbody
+            if not dblocks and not (jname == "no-regressions" and uses_sealed_runner):
                 fail(errors, f"pr-checks.yml:{jname}: must execute inside pinned check-runner@sha256 container")
             for db in dblocks:
                 for flag in required_docker_flags:
@@ -306,6 +307,8 @@ def main() -> int:
             fail(errors, "pr-checks.yml: forbidden naive `tail -N` log truncation detected")
         if "python3 tools/checks.py" in nc:
             fail(errors, "pr-checks.yml: must NOT execute PR-controlled `python3 tools/checks.py` on the host runner")
+        if "python3 harness/run.py" in nc:
+            fail(errors, "pr-checks.yml: must NOT fall back to executing untrusted PR `python3 harness/run.py` (H-5)")
 
     # 5. arbiter.yml checks
     if "arbiter.yml" in wf_texts:
