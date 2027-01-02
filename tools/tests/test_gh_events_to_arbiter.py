@@ -854,6 +854,9 @@ class TestGhEventsToArbiter(unittest.TestCase):
         self.assertEqual(bridge.compute_next_work(lk, owner_id=201, now_utc=bridge.dt.datetime(2027, 1, 11, tzinfo=bridge.dt.timezone.utc))["action"], "claim_issue")
         rev = json.loads(json.dumps(no_pr)); rev["pull_requests"] = {}; rev["issues"].pop("6"); rev["issues"]["4"]["ready_mark"] = {"revoked": True}
         self.assertEqual((bridge.compute_next_work(rev, owner_id=201)["action"], bridge.compute_next_work(rev, owner_id=201)["target"]["issue_number"]), ("ready_issue", 4))
+        full_rd = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "build", "review_assignments": [{"owner_id": 1, "redrawn": True}, {"owner_id": 2, "redrawn": True}, {"owner_id": 3, "redrawn": True}]})
+        part_rd = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "build", "review_assignments": [{"owner_id": 1, "redrawn": False, "model_family": "anthropic"}, {"owner_id": 2, "redrawn": False, "model_family": "anthropic"}, {"owner_id": 3, "redrawn": True}]}, owners={"1": {"owner_id": 1, "model_family": "anthropic"}, "4": {"owner_id": 4, "model_family": "anthropic"}, "5": {"owner_id": 5, "model_family": "openai"}})
+        self.assertEqual((full_rd["min_families"], part_rd["min_families"], part_rd["prefer_exclude_ids"]), (2, 1, [1, 4]))
 
 
 if __name__ == "__main__":

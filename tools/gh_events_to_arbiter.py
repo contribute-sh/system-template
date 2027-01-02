@@ -835,14 +835,7 @@ def build_assign_reviewers_event(
 
 
 def build_lapse_event(issue_number: int, attempt: int, created_at: str, reason: str = "inactivity_48h") -> dict[str, Any]:
-    return {
-        "comment_id": deterministic_synth_id(SYNTH_LAPSE_BASE, f"{issue_number}:{attempt}:lapse"),
-        "created_at": created_at,
-        "type": "lapse",
-        "is_arbiter": True,
-        "issue_number": int(issue_number),
-        "reason": str(reason or "inactivity_48h"),
-    }
+    return {"comment_id": deterministic_synth_id(SYNTH_LAPSE_BASE, f"{issue_number}:{attempt}:lapse"), "created_at": created_at, "type": "lapse", "is_arbiter": True, "issue_number": int(issue_number), "reason": str(reason or "inactivity_48h")}
 
 
 def compute_claim_expired(claim: dict[str, Any], now_utc: dt.datetime) -> tuple[bool, str]:
@@ -850,19 +843,13 @@ def compute_claim_expired(claim: dict[str, Any], now_utc: dt.datetime) -> tuple[
     if not isinstance(claim, dict):
         return False, ""
     now_dt = now_utc.astimezone(dt.timezone.utc)
-    active_sec = int(claim.get("active_elapsed_sec") or 0)
-    inactivity_sec = int(claim.get("inactivity_elapsed_sec") or 0)
+    active_sec, inactivity_sec = int(claim.get("active_elapsed_sec") or 0), int(claim.get("inactivity_elapsed_sec") or 0)
     if not claim.get("paused_since"):
         ref = parse_iso_utc(str(claim.get("last_activity_at") or "")) or parse_iso_utc(str(claim.get("claimed_at") or ""))
         if ref is not None and now_dt > ref:
             delta = int((now_dt - ref).total_seconds())
-            active_sec += delta
-            inactivity_sec += delta
-    if active_sec >= CLAIM_HARD_MAX_ACTIVE_LIMIT_SEC:
-        return True, "hard_max_7d"
-    if inactivity_sec >= CLAIM_INACTIVITY_LIMIT_SEC:
-        return True, "inactivity_48h"
-    return False, ""
+            active_sec, inactivity_sec = active_sec + delta, inactivity_sec + delta
+    return (True, "hard_max_7d") if active_sec >= CLAIM_HARD_MAX_ACTIVE_LIMIT_SEC else ((True, "inactivity_48h") if inactivity_sec >= CLAIM_INACTIVITY_LIMIT_SEC else (False, ""))
 
 
 def collect_expired_claim_lapse_events(state: dict[str, Any] | None, now_utc: dt.datetime) -> list[dict[str, Any]]:
@@ -870,30 +857,25 @@ def collect_expired_claim_lapse_events(state: dict[str, Any] | None, now_utc: dt
     if not isinstance(state, dict):
         return []
     now_dt = now_utc.astimezone(dt.timezone.utc)
-    now_iso = fmt_iso_utc(now_dt)
-    issues = state.get("issues") or {}
-    events: list[dict[str, Any]] = []
+    now_iso, issues, events = fmt_iso_utc(now_dt), state.get("issues") or {}, []
     for num_str in sorted(issues, key=lambda s: int(s) if str(s).isdigit() else 0):
         iss = issues.get(num_str)
         claim = iss.get("active_claim") if isinstance(iss, dict) else None
-        if not isinstance(claim, dict):
-            continue
-        expired, reason = compute_claim_expired(claim, now_dt)
-        issue_num = int(iss.get("number") or (int(num_str) if str(num_str).isdigit() else 0))
+        expired, reason = compute_claim_expired(claim, now_dt) if isinstance(claim, dict) else (False, "")
+        issue_num = int(iss.get("number") or (int(num_str) if str(num_str).isdigit() else 0)) if isinstance(iss, dict) else 0
         if expired and issue_num > 0:
-            attempt = int(claim.get("attempt") or iss.get("attempt_count") or 1)
-            events.append(build_lapse_event(issue_num, attempt, now_iso, reason=reason))
-    events.sort(key=lambda e: (str(e["created_at"]), int(e["comment_id"])))
-    return events
+            events.append(build_lapse_event(issue_num, int(claim.get("attempt") or iss.get("attempt_count") or 1), now_iso, reason=reason))
+    return sorted(events, key=lambda e: (str(e["created_at"]), int(e["comment_id"])))
 
 
 def compute_pr_redraw_plan(
     pr_rec: dict[str, Any] | None,
     pending_redraws: list[dict[str, Any]] | None = None,
     target_panel_size: int = 3,
+    owners: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Determine whether an open PR needs an initial draw or silent-reviewer replacement redraw."""
-    noop = {"needs_draw": False, "is_redraw": False, "needed_count": 0, "exclude_ids": [], "round_num": 0}
+    noop = {"needs_draw": False, "is_redraw": False, "needed_count": 0, "exclude_ids": [], "prefer_exclude_ids": [], "round_num": 0, "min_families": 2, "retained_families": []}
     if not isinstance(pr_rec, dict) or str(pr_rec.get("state") or "").lower() != "open":
         return noop
     pr_num = int(pr_rec.get("number") or 0)
@@ -903,15 +885,19 @@ def compute_pr_redraw_plan(
         return noop
     assignments = [a for a in (pr_rec.get("review_assignments") or []) if isinstance(a, dict)]
     if not assignments:
-        return {"needs_draw": True, "is_redraw": False, "needed_count": target_panel_size, "exclude_ids": [], "round_num": 0}
-    active_ids = sorted({int(a.get("owner_id") or 0) for a in assignments if not a.get("redrawn") and int(a.get("owner_id") or 0) > 0})
+        return {**noop, "needs_draw": True, "needed_count": target_panel_size}
+    active = [a for a in assignments if not a.get("redrawn") and int(a.get("owner_id") or 0) > 0]
+    active_ids = sorted({int(a.get("owner_id") or 0) for a in active})
+    retained_fams = sorted({str(a.get("model_family") or ((owners or {}).get(str(int(a.get("owner_id") or 0))) or {}).get("model_family") or "").lower() for a in active} - {"", "unknown"})
     redrawn_count = sum(1 for a in assignments if a.get("redrawn"))
     pr_pending = [p for p in (pending_redraws or []) if isinstance(p, dict) and int(p.get("pr_number") or 0) == pr_num]
     needed = max(0, target_panel_size - len(active_ids))
     if (redrawn_count == 0 and not pr_pending) or needed <= 0:
-        return {**noop, "exclude_ids": active_ids}
+        return {**noop, "exclude_ids": active_ids, "retained_families": retained_fams}
     round_num = max(len(assignments), redrawn_count, int(pr_rec.get("redraw_count") or 0), len(pr_pending), 1)
-    return {"needs_draw": True, "is_redraw": True, "needed_count": needed, "exclude_ids": active_ids, "round_num": round_num}
+    min_fams = 2 if (not active_ids or (len(retained_fams) < 2 and needed >= 2)) else 1
+    prefer_ex = sorted({int(o.get("owner_id") or k) for k, o in (owners or {}).items() if isinstance(o, dict) and str(o.get("model_family") or "").lower() in retained_fams}) if len(retained_fams) == 1 and needed == 1 else []
+    return {"needs_draw": True, "is_redraw": True, "needed_count": needed, "exclude_ids": active_ids, "prefer_exclude_ids": prefer_ex, "round_num": round_num, "min_families": min_fams, "retained_families": retained_fams}
 
 
 def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: str = "", pr_checks: list[dict[str, Any]] | None = None, now_utc: dt.datetime | None = None) -> dict[str, Any]:

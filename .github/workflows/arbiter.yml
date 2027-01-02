@@ -373,27 +373,19 @@ jobs:
               subprocess.run(["git", "-C", "repo", "fetch", "--no-tags", "origin", f"pull/{num}/head"], check=False)
 
               # Draw 3 reviewers across >= 2 model families (G2) and replace silent >6h reviewers automatically
-              draw_plan = bridge.compute_pr_redraw_plan(pr_rec, pending_redraws=(state.get("system") or {}).get("pending_redraws") or [])
+              draw_plan = bridge.compute_pr_redraw_plan(pr_rec, pending_redraws=(state.get("system") or {}).get("pending_redraws") or [], owners=state.get("owners"))
               round_num = int(draw_plan["round_num"])
               seed_str = f"{repo}:{num}:{head_sha}" if not draw_plan["is_redraw"] else f"{repo}:{num}:{head_sha}:redraw:{round_num}"
-              seed = hashlib.sha256(seed_str.encode("utf-8")).hexdigest()
-              draw_path = pathlib.Path(f"/tmp/draw-{num}.json")
+              seed, draw_path = hashlib.sha256(seed_str.encode("utf-8")).hexdigest(), pathlib.Path(f"/tmp/draw-{num}.json")
               if draw_path.exists():
                   draw_path.unlink()
-              draw_cmd = [
-                  arbiter_bin, "draw",
-                  "--state", "_ledger/state.json",
-                  "--pr", num,
-                  "--seed", seed,
-                  "--count", str(max(1, draw_plan["needed_count"])),
-                  "--min-families", "2" if not draw_plan["is_redraw"] else "1",
-                  "--now", now_iso,
-                  "--out", str(draw_path),
-              ]
-              if draw_plan["exclude_ids"]:
-                  draw_cmd.extend(["--exclude", ",".join(str(x) for x in draw_plan["exclude_ids"])])
+              base_cmd = [arbiter_bin, "draw", "--state", "_ledger/state.json", "--pr", num, "--seed", seed, "--count", str(max(1, draw_plan["needed_count"])), "--min-families", str(draw_plan.get("min_families", 2)), "--now", now_iso, "--out", str(draw_path)]
               if draw_plan["needs_draw"]:
-                  subprocess.run(draw_cmd, check=False)
+                  pref_ex = sorted(set(draw_plan["exclude_ids"]) | set(draw_plan.get("prefer_exclude_ids") or []))
+                  if pref_ex != draw_plan["exclude_ids"]:
+                      subprocess.run(base_cmd + ["--exclude", ",".join(str(x) for x in pref_ex)], check=False)
+                  if not draw_path.is_file() or not (json.loads(draw_path.read_text(encoding="utf-8")).get("reviewers")):
+                      subprocess.run(base_cmd + (["--exclude", ",".join(str(x) for x in draw_plan["exclude_ids"])] if draw_plan["exclude_ids"] else []), check=False)
               if pr_rec is not None and draw_plan["needs_draw"] and draw_path.is_file():
                   draw_res = json.loads(draw_path.read_text(encoding="utf-8"))
                   reviewers = draw_res.get("reviewers") or []
@@ -415,9 +407,10 @@ jobs:
                           rlist = ", ".join(f"`{r['login']}` ({r['model_family']})" for r in reviewers)
                           req_confs = 2 if str(pr_rec.get("kind") or "") in ("shape", "upkeep") else 1
                           verb = f"Redrew replacement reviewer(s) (round {round_num})" if draw_plan["is_redraw"] else "Drawn reviewers"
+                          panel_fams = set(draw_plan.get("retained_families") or []) | ({str(r.get("model_family") or "").lower() for r in reviewers} - {"", "unknown"})
                           comment_body = (
                               f"[arbiter] {verb} for PR #{num} at `{head_sha[:12]}` "
-                              f"(needs {req_confs} confirmation(s), multi-family={draw_res.get('multi_family_satisfied')}): "
+                              f"(needs {req_confs} confirmation(s), multi-family={len(panel_fams) >= 2}): "
                               f"{rlist}\n\n"
                               f"Review strictly from the prose-stripped diff and clause spec inside `check-runner`, "
                               f"then post `/confirm {head_sha[:12]}` or `/object <reason>` with rationale and a fresh test case.\n"
