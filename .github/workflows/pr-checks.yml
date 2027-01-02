@@ -6,7 +6,7 @@ name: PR Checks
 #   `contribute-sh/check-runner` (ZERO PR code).
 # - All 4 downstream checks (`build`, `issue-tests`, `no-regressions`, `size-and-format`) have
 #   ZERO job-level `if:` skip conditions across shape, build, upkeep, revert, and amendment.
-# - Stage-0 G3 `arbiter check-stubs` runs BEFORE container execution using pinned `contribute-sh/arbiter@v1.1.2`.
+# - Stage-0 G3 `arbiter check-stubs` runs BEFORE container execution using pinned `contribute-sh/arbiter@v1.1.3`.
 # - Untrusted PR code runs strictly inside pinned `check-runner@sha256` from `check-runner.lock`
 #   via `_check-runner/scripts/run_check_runner.sh` and `_check-runner/scripts/run_sealed_cases.py`
 #   (expected outputs never mounted in container).
@@ -44,11 +44,11 @@ jobs:
           path: _ledger
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.3
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.2
+          ref: v1.0.3
           path: _check-runner
           persist-credentials: false
 
@@ -171,19 +171,19 @@ jobs:
           path: repo
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/arbiter@v1.1.2
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.3
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/arbiter
-          ref: v1.1.2
+          ref: v1.1.3
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.3
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.2
+          ref: v1.0.3
           path: _check-runner
           persist-credentials: false
 
@@ -255,19 +255,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/arbiter@v1.1.2
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.3
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/arbiter
-          ref: v1.1.2
+          ref: v1.1.3
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.3
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.2
+          ref: v1.0.3
           path: _check-runner
           persist-credentials: false
 
@@ -386,19 +386,19 @@ jobs:
           path: repo
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/arbiter@v1.1.2
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.3
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/arbiter
-          ref: v1.1.2
+          ref: v1.1.3
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.3
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.2
+          ref: v1.0.3
           path: _check-runner
           persist-credentials: false
 
@@ -531,19 +531,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/arbiter@v1.1.2
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.3
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/arbiter
-          ref: v1.1.2
+          ref: v1.1.3
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.3
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.2
+          ref: v1.0.3
           path: _check-runner
           persist-credentials: false
 

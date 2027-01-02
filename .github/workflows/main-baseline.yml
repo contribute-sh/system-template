@@ -42,11 +42,11 @@ jobs:
           token: ${{ steps.arbiter-app-token.outputs.token }}
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.3
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.2
+          ref: v1.0.3
           path: _check-runner
           persist-credentials: false
 

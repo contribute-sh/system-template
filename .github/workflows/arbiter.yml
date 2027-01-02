@@ -3,7 +3,7 @@ name: Arbiter
 # Automated 6-primitive Arbiter workflow (replaces manual visit.py):
 # - Serialized via `concurrency: { group: arbiter-ledger, cancel-in-progress: false }` so bursts never drop commands.
 # - NEVER triggers on `pull_request_target` and NEVER executes untrusted PR code on the host (only trusted `main` + `ledger`).
-# - Checks out pinned `contribute-sh/arbiter@v1.1.2` and `contribute-sh/check-runner@v1.0.2` natively in Actions.
+# - Checks out pinned `contribute-sh/arbiter@v1.1.3` and `contribute-sh/check-runner@v1.0.3` natively in Actions.
 # - Converts GitHub REST comments to canonical Arbiter Event JSON via `tools/gh_events_to_arbiter.py`,
 #   runs `arbiter reduce` atomically (#6), draws 3 multi-family reviewers (`arbiter draw`, G2),
 #   builds prose-stripped review bundles (`arbiter bundle`, strip_prose=True + Tests=2, G1),
@@ -67,19 +67,19 @@ jobs:
           token: ${{ steps.arbiter-app-token.outputs.token }}
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/arbiter@v1.1.2
+      - name: Checkout pinned contribute-sh/arbiter@v1.1.3
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/arbiter
-          ref: v1.1.2
+          ref: v1.1.3
           path: _arbiter
           persist-credentials: false
 
-      - name: Checkout pinned contribute-sh/check-runner@v1.0.2
+      - name: Checkout pinned contribute-sh/check-runner@v1.0.3
         uses: actions/checkout@v4
         with:
           repository: contribute-sh/check-runner
-          ref: v1.0.2
+          ref: v1.0.3
           path: _check-runner
           persist-credentials: false
 
@@ -489,9 +489,11 @@ jobs:
                                           osum = ores.get("summary") or {}
                                           ftot = int(osum.get("fresh_total") or osum.get("total") or 0)
                                           fpass = int(osum.get("fresh_passed") or osum.get("passed") or 0)
+                                          expected_obj = int(fresh_meta.get("objection_total") or 0)
                                           if (
                                               ores.get("passed") is True
                                               and ftot > 0
+                                              and ftot >= expected_obj
                                               and fpass == ftot
                                               and int(osum.get("failed") or 0) == 0
                                               and int(osum.get("errors") or 0) == 0
@@ -564,63 +566,85 @@ jobs:
                   state = json.loads(pathlib.Path("_ledger/state.json").read_text(encoding="utf-8"))
                   pr_rec = (state.get("pull_requests") or {}).get(num)
 
-              # Draw 3 reviewers across >= 2 model families (G2) using unpredictable HMAC seed (H-4)
-              pr_created_at = str(pr.get("created_at") or "")
-              if draw_secret:
-                  seed = hmac.new(
-                      draw_secret.encode("utf-8"),
-                      f"{repo}:{num}:{head_sha}:{pr_created_at}".encode("utf-8"),
-                      hashlib.sha256,
-                  ).hexdigest()
-              else:
-                  ndjson_sha = str((state.get("meta") or {}).get("ndjson_sha256") or "")
-                  seed = hashlib.sha256(
-                      f"{repo}:{num}:{head_sha}:{pr_created_at}:{main_sha_env}:{ndjson_sha}".encode("utf-8")
-                  ).hexdigest()
-              draw_path = pathlib.Path(f"/tmp/draw-{num}.json")
-              if draw_path.exists():
-                  draw_path.unlink()
-              subprocess.run(
-                  [
+              # Draw up to 3 active reviewers across >= 2 model families (G2) using unpredictable HMAC seed (H-4),
+              # including replacement draws whenever silent reviewers are marked redrawn.
+              existing_assignments = list((pr_rec or {}).get("review_assignments") or [])
+              active_assignments = [a for a in existing_assignments if not a.get("redrawn")]
+              redrawn_count = sum(1 for a in existing_assignments if a.get("redrawn"))
+              active_owner_ids = [int(a["owner_id"]) for a in active_assignments if a.get("owner_id")]
+              already_assigned_ids = {int(a["owner_id"]) for a in existing_assignments if a.get("owner_id")}
+              needed_reviewers = max(0, 3 - len(active_assignments))
+
+              if pr_rec is not None and needed_reviewers > 0:
+                  pr_created_at = str(pr.get("created_at") or "")
+                  if draw_secret:
+                      seed = hmac.new(
+                          draw_secret.encode("utf-8"),
+                          f"{repo}:{num}:{head_sha}:{pr_created_at}:r{redrawn_count}".encode("utf-8"),
+                          hashlib.sha256,
+                      ).hexdigest()
+                  else:
+                      ndjson_sha = str((state.get("meta") or {}).get("ndjson_sha256") or "")
+                      seed = hashlib.sha256(
+                          f"{repo}:{num}:{head_sha}:{pr_created_at}:r{redrawn_count}:{main_sha_env}:{ndjson_sha}".encode("utf-8")
+                      ).hexdigest()
+                  draw_path = pathlib.Path(f"/tmp/draw-{num}.json")
+                  if draw_path.exists():
+                      draw_path.unlink()
+                  draw_cmd = [
                       arbiter_bin, "draw",
                       "--state", "_ledger/state.json",
                       "--pr", num,
                       "--seed", seed,
-                      "--count", "3",
+                      "--count", str(needed_reviewers),
                       "--min-families", "2",
                       "--out", str(draw_path),
-                  ],
-                  check=False,
-              )
-              if pr_rec is not None and draw_path.is_file():
-                  draw_res = json.loads(draw_path.read_text(encoding="utf-8"))
-                  reviewers = draw_res.get("reviewers") or []
-                  if reviewers and not (pr_rec.get("review_assignments") or []):
-                      followup_events.append(
-                          bridge.build_assign_reviewers_event(
-                              pr_number=pr_int,
-                              gh_pr_id=gh_pr_id,
-                              head_sha=head_sha,
-                              reviewer_owner_ids=[int(r["owner_id"]) for r in reviewers],
-                              created_at=now_iso,
+                  ]
+                  if active_owner_ids:
+                      draw_cmd.extend(["--exclude", ",".join(str(x) for x in active_owner_ids)])
+                  subprocess.run(draw_cmd, check=False)
+                  if draw_path.is_file():
+                      draw_res = json.loads(draw_path.read_text(encoding="utf-8"))
+                      reviewers = [
+                          r for r in (draw_res.get("reviewers") or [])
+                          if int(r["owner_id"]) not in already_assigned_ids
+                      ][:needed_reviewers]
+                      if reviewers:
+                          # Persist assignments immediately so replacement reviewers are active before can-merge runs.
+                          reduce_followup([
+                              bridge.build_assign_reviewers_event(
+                                  pr_number=pr_int,
+                                  gh_pr_id=gh_pr_id,
+                                  head_sha=head_sha,
+                                  reviewer_owner_ids=[int(r["owner_id"]) for r in reviewers],
+                                  created_at=now_iso,
+                              )
+                          ])
+                          state = json.loads(pathlib.Path("_ledger/state.json").read_text(encoding="utf-8"))
+                          pr_rec = (state.get("pull_requests") or {}).get(num)
+                          marker = f"<!-- arbiter-draw:pr={num}:sha={head_sha[:12]}:r={redrawn_count} -->"
+                          legacy_marker = f"<!-- arbiter-draw:pr={num}:sha={head_sha[:12]} -->"
+                          legacy_clerk_marker = f"<!-- clerk-draw:pr={num}:sha={head_sha[:12]} -->"
+                          existing_comments = gh("GET", f"repos/{repo}/issues/{num}/comments?per_page=100")
+                          has_marker = any(
+                              (marker in str(c.get("body") or ""))
+                              or (redrawn_count == 0 and (legacy_marker in str(c.get("body") or "") or legacy_clerk_marker in str(c.get("body") or "")))
+                              for c in existing_comments
                           )
-                      )
-                      marker = f"<!-- arbiter-draw:pr={num}:sha={head_sha[:12]} -->"
-                      legacy_marker = f"<!-- clerk-draw:pr={num}:sha={head_sha[:12]} -->"
-                      existing_comments = gh("GET", f"repos/{repo}/issues/{num}/comments?per_page=100")
-                      if not any((marker in str(c.get("body") or "") or legacy_marker in str(c.get("body") or "")) for c in existing_comments):
-                          rlist = ", ".join(f"`{r['login']}` ({r['model_family']})" for r in reviewers)
-                          req_confs = 2 if str(pr_rec.get("kind") or "") in ("shape", "upkeep") else 1
-                          comment_body = (
-                              f"[arbiter] Drawn reviewers for PR #{num} at `{head_sha[:12]}` "
-                              f"(needs {req_confs} confirmation(s), multi-family={draw_res.get('multi_family_satisfied')}): "
-                              f"{rlist}\n\n"
-                              f"Review strictly from the prose-stripped diff and clause spec inside `check-runner`, "
-                              f"then post `/confirm {head_sha[:12]}` or `/object <reason>` with rationale and a fresh test case.\n"
-                              f"{marker}\n"
-                          )
-                          gh("POST", f"repos/{repo}/issues/{num}/comments", {"body": comment_body})
-                          print(f"[arbiter] Posted reviewer draw comment on PR #{num}: {rlist}")
+                          if not has_marker:
+                              rlist = ", ".join(f"`{r['login']}` ({r['model_family']})" for r in reviewers)
+                              req_confs = 2 if str(pr_rec.get("kind") or "") in ("shape", "upkeep") else 1
+                              draw_label = "Replacement reviewers drawn" if redrawn_count > 0 else "Drawn reviewers"
+                              comment_body = (
+                                  f"[arbiter] {draw_label} for PR #{num} at `{head_sha[:12]}` "
+                                  f"(needs {req_confs} confirmation(s), multi-family={draw_res.get('multi_family_satisfied')}): "
+                                  f"{rlist}\n\n"
+                                  f"Review strictly from the prose-stripped diff and clause spec inside `check-runner`, "
+                                  f"then post `/confirm {head_sha[:12]}` or `/object <reason>` with rationale and a fresh test case.\n"
+                                  f"{marker}\n"
+                              )
+                              gh("POST", f"repos/{repo}/issues/{num}/comments", {"body": comment_body})
+                              print(f"[arbiter] Posted reviewer draw comment on PR #{num} (r={redrawn_count}): {rlist}")
 
               # Build mandatory prose-stripped review bundle (G1: strip_prose=True + Tests=2 anchor)
               subprocess.run(
