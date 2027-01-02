@@ -844,6 +844,13 @@ class TestGhEventsToArbiter(unittest.TestCase):
         p2 = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "build", "review_assignments": [{"owner_id": 1, "redrawn": True}, {"owner_id": 2, "redrawn": True}, {"owner_id": 3, "redrawn": False}, {"owner_id": 4, "redrawn": False}]})
         self.assertLess(p1["round_num"], p2["round_num"])
         self.assertNotEqual(bridge.build_assign_reviewers_event(15, 15, "h", [4], "2026-12-01T00:00:00Z", p1["round_num"])["comment_id"], bridge.build_assign_reviewers_event(15, 15, "h", [5], "2026-12-01T00:00:00Z", p2["round_num"])["comment_id"])
+        linked = json.loads(json.dumps(no_pr)); linked["machine_to_owner"] = {"9001": 201}
+        self.assertEqual(bridge.compute_next_work(linked, owner_id=9001)["action"], "resume_claim")
+        excl = json.loads(json.dumps(free)); excl["issues"]["5"].update({"clauses": ["C05"], "test_author_owner_ids": []}); excl["clause_test_authors"] = {"C05": [201]}
+        self.assertEqual(bridge.compute_next_work(excl, owner_id=201)["action"], "ready_issue")
+        p_pipe = subprocess.run(["bash", "-c", f'python3 "{bridge.__file__}" next-work --state <(echo \'{{"system":{{"stopped":true}}}}\')'], capture_output=True, text=True)
+        self.assertEqual(p_pipe.returncode, 0, p_pipe.stderr)
+        self.assertTrue(json.loads(p_pipe.stdout)["stop_loop"])
 
 
 if __name__ == "__main__":

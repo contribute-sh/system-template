@@ -924,7 +924,10 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
     if rel:
         return {"action": "stop", "stop_loop": True, "reason": f"System released as {rel}", "retry_after_sec": 0, "target": None}
 
+    m2o = st.get("machine_to_owner") or {}
     oid = int(owner_id or 0)
+    if oid > 0 and str(oid) in m2o:
+        oid = int(m2o[str(oid)])
     if oid <= 0 and login:
         want = login.strip().lower()
         for k, rec in owners.items():
@@ -937,7 +940,7 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
     my_prs = [p for p in open_prs if oid > 0 and int(p.get("author_owner_id") or 0) == oid]
 
     for pr in my_prs:
-        objs = [o for o in (pr.get("objections") or []) if isinstance(o, dict) and str(o.get("status") or "open").lower() == "open" and not o.get("resolved")]
+        objs = [o for o in (pr.get("objections") or []) if isinstance(o, dict) and str(o.get("status") or "open").lower() in ("open", "upheld") and not o.get("resolved")]
         if objs:
             return {"action": "fix_objection", "stop_loop": False, "reason": f"PR #{pr.get('number')} has {len(objs)} open objection(s).", "retry_after_sec": 15, "target": {"pr_number": pr.get("number"), "head_sha": pr.get("head_sha"), "objections": objs}}
 
@@ -987,14 +990,15 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
             return {"action": "review_pr", "stop_loop": False, "reason": f"Review PR #{pick['pr_number']}.", "retry_after_sec": 15, "target": pick}
 
     if claim_num <= 0 and not my_prs:
-        free = []
+        free, clause_authors = [], st.get("clause_test_authors") or {}
         for iss in sorted((i for i in issues.values() if isinstance(i, dict)), key=lambda i: int(i.get("number") or 0)):
             kind = str(iss.get("kind") or iss.get("issue_kind") or "build").lower()
             if str(iss.get("status") or "").lower() != "ready" or iss.get("active_claim"):
                 continue
             if any(int(d) not in merged_issues for d in (iss.get("depends_on") or []) if str(d).isdigit()):
                 continue
-            if oid > 0 and kind == "build" and int(iss.get("author_owner_id") or 0) == oid:
+            test_authors = {int(x) for x in (iss.get("test_author_owner_ids") or []) if str(x).isdigit()} | {int(x) for cl in (iss.get("clauses") or []) for x in (clause_authors.get(str(cl)) or []) if str(x).isdigit()}
+            if oid > 0 and kind == "build" and (int(iss.get("author_owner_id") or 0) == oid or oid in test_authors):
                 continue
             free.append({"issue_number": iss.get("number"), "title": iss.get("title") or f"Issue #{iss.get('number')}", "kind": kind, "points": iss.get("points") or 1, "allowed_files": iss.get("allowed_files") or []})
         if free:
@@ -1441,8 +1445,16 @@ def cmd_resolve_reverted_pr(args: argparse.Namespace) -> int:
 
 
 def cmd_next_work(args: argparse.Namespace) -> int:
-    state = json.loads(pathlib.Path(args.state).read_text(encoding="utf-8")) if args.state and pathlib.Path(args.state).is_file() else {}
-    pr_checks = json.loads(pathlib.Path(args.pr_checks).read_text(encoding="utf-8")) if getattr(args, "pr_checks", "") and pathlib.Path(args.pr_checks).is_file() else None
+    def _load(p: str, default: Any) -> Any:
+        if not p:
+            return default
+        if p == "-":
+            return json.loads(sys.stdin.read() or "{}")
+        path = pathlib.Path(p)
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+
+    state = _load(args.state or "", {})
+    pr_checks = _load(getattr(args, "pr_checks", "") or "", None)
     res = compute_next_work(state, owner_id=args.owner_id, login=args.login or "", pr_checks=pr_checks if isinstance(pr_checks, list) else None)
     text = json.dumps(res, indent=2) + "\n"
     if args.out:
