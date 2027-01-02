@@ -568,15 +568,22 @@ def extract_fresh_cases_for_pr(
     referenced_paths: list[str] = []
     invalid_paths: list[str] = []
 
+    seen_conf_ids: set[str] = set()
     for idx, conf in enumerate(pr.get("confirmations") or [], start=1):
         if conf.get("voided") or conf.get("voided_reason"):
             continue
         fc = conf.get("fresh_case")
         if isinstance(fc, dict) and fc:
-            case_id = str(fc.get("id") or f"confirm-{conf.get('comment_id', idx)}")
+            cid = conf.get("comment_id") or idx
+            fc_out = dict(fc)
+            case_id = str(fc_out.get("id") or f"confirm-{cid}")
+            if case_id in seen_conf_ids:
+                case_id = f"{case_id}__conf_{cid}_{idx}"
+                fc_out["id"] = case_id
+            seen_conf_ids.add(case_id)
             safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", case_id).strip("_") or f"confirm-{idx}"
-            dest = out_dir / f"{safe_name}.json"
-            dest.write_text(json.dumps(fc, indent=2) + "\n", encoding="utf-8")
+            dest = out_dir / f"conf_{cid}_{idx}_{safe_name}.json"
+            dest.write_text(json.dumps(fc_out, indent=2) + "\n", encoding="utf-8")
             extracted.append(str(dest))
         fcp = str(conf.get("fresh_case_path") or "").strip()
         if fcp:
@@ -590,16 +597,23 @@ def extract_fresh_cases_for_pr(
     obj_extracted: list[str] = []
     obj_referenced: list[str] = []
     obj_invalid: list[str] = []
+    seen_obj_ids: set[str] = set()
     for idx, obj in enumerate(pr.get("objections") or [], start=1):
         if str(obj.get("status") or "").lower() != "open" or obj.get("disputed"):
             continue
         fc = obj.get("fresh_case")
         if isinstance(fc, dict) and fc:
             obj_dir.mkdir(parents=True, exist_ok=True)
-            case_id = str(fc.get("id") or f"objection-{obj.get('comment_id', idx)}")
+            cid = obj.get("comment_id") or idx
+            fc_out = dict(fc)
+            case_id = str(fc_out.get("id") or f"objection-{cid}")
+            if case_id in seen_obj_ids:
+                case_id = f"{case_id}__obj_{cid}_{idx}"
+                fc_out["id"] = case_id
+            seen_obj_ids.add(case_id)
             safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", case_id).strip("_") or f"objection-{idx}"
-            dest = obj_dir / f"{safe_name}.json"
-            dest.write_text(json.dumps(fc, indent=2) + "\n", encoding="utf-8")
+            dest = obj_dir / f"obj_{cid}_{idx}_{safe_name}.json"
+            dest.write_text(json.dumps(fc_out, indent=2) + "\n", encoding="utf-8")
             obj_extracted.append(str(dest))
         fcp = str(obj.get("fresh_case_path") or "").strip()
         if fcp:

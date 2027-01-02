@@ -898,6 +898,27 @@ class TestGhEventsToArbiter(unittest.TestCase):
         self.assertEqual(len(evs), 1)
         self.assertNotIn("is_arbiter", evs[0])
 
+        # Colliding inline objection case IDs must receive unique filenames and disambiguated case IDs
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            colliding_state = {
+                "pull_requests": {
+                    "7": {
+                        "confirmations": [],
+                        "objections": [
+                            {"comment_id": 1001, "status": "open", "fresh_case": {"id": "regression", "argv": ["--a"]}},
+                            {"comment_id": 1002, "status": "open", "fresh_case": {"id": "regression", "argv": ["--b"]}},
+                        ],
+                    }
+                }
+            }
+            extracted = bridge.extract_fresh_cases_for_pr(colliding_state, 7, tmp / "conf", tmp / "obj")
+            self.assertEqual(extracted["objection_total"], 2)
+            obj_files = [pathlib.Path(p) for p in extracted["objection_extracted_files"]]
+            self.assertEqual(len(set(obj_files)), 2)
+            self.assertTrue(all(f.is_file() for f in obj_files))
+            self.assertEqual(len({json.loads(f.read_text(encoding="utf-8"))["id"] for f in obj_files}), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
