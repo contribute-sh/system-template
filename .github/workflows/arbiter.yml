@@ -617,6 +617,7 @@ jobs:
                                   head_sha=head_sha,
                                   reviewer_owner_ids=[int(r["owner_id"]) for r in reviewers],
                                   created_at=now_iso,
+                                  redraw_round=redrawn_count,
                               )
                           ])
                           state = json.loads(pathlib.Path("_ledger/state.json").read_text(encoding="utf-8"))
