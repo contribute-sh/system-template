@@ -966,7 +966,8 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
         iss = issues.get(str(claim_num)) or {}
         return {"action": "resume_claim", "stop_loop": False, "reason": f"Resume active claim on issue #{claim_num}.", "retry_after_sec": 15, "target": {"issue_number": claim_num, "title": iss.get("title") or f"Issue #{claim_num}", "kind": iss.get("kind") or iss.get("issue_kind") or "build", "allowed_files": iss.get("allowed_files") or []}}
 
-    is_cal = bool((owner_rec or {}).get("calibrated")) if owner_rec else False
+    is_cal = bool((owner_rec or {}).get("calibrated") or (owner_rec or {}).get("is_confirmer")) if owner_rec else False
+    open_peers = 0
     if oid > 0 and is_cal and not (owner_rec or {}).get("barred"):
         assigned, confirmable = [], []
         for pr in open_prs:
@@ -975,12 +976,16 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
             iss_num = int(pr.get("issue_number") or 0)
             iss_rec = issues.get(str(iss_num)) if iss_num > 0 else None
             kind = str(pr.get("kind") or "build").lower()
-            if iss_rec and kind == "build" and int(iss_rec.get("author_owner_id") or 0) == oid:
+            if iss_rec and kind in ("build", "bug_fix") and int(iss_rec.get("author_owner_id") or 0) == oid:
                 continue
-            confs = [c for c in (pr.get("confirmations") or []) if isinstance(c, dict) and not c.get("voided") and not c.get("voided_reason")]
-            if any(int(c.get("owner_id") or 0) == oid for c in confs) or len(confs) >= (2 if kind in ("shape", "upkeep", "revert") else 1):
+            head = str(pr.get("head_sha") or "")
+            confs = [c for c in (pr.get("confirmations") or []) if isinstance(c, dict) and not c.get("voided") and not c.get("voided_reason") and (not head or not c.get("head_sha") or c.get("head_sha") == head)]
+            if any(int(c.get("owner_id") or 0) == oid for c in confs) or len(confs) >= (2 if kind in ("shape", "upkeep") else 1):
                 continue
-            entry = {"pr_number": pr.get("number"), "head_sha": pr.get("head_sha"), "kind": kind, "issue_number": iss_num}
+            open_peers += 1
+            if any(isinstance(o, dict) and int(o.get("owner_id") or 0) == oid and (not head or not o.get("head_sha") or o.get("head_sha") == head) for o in (pr.get("objections") or [])):
+                continue
+            entry = {"pr_number": pr.get("number"), "head_sha": head, "kind": kind, "issue_number": iss_num}
             if any(isinstance(a, dict) and int(a.get("owner_id") or 0) == oid and not a.get("redrawn") and not a.get("responded_at") for a in (pr.get("review_assignments") or [])):
                 assigned.append(entry)
             else:
@@ -989,6 +994,7 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
             pick = (assigned or confirmable)[0]
             return {"action": "review_pr", "stop_loop": False, "reason": f"Review PR #{pick['pr_number']}.", "retry_after_sec": 15, "target": pick}
 
+    duty_bal = int(((owner_rec or {}).get("review_duty") or {}).get("balance") or 0)
     if claim_num <= 0 and not my_prs:
         free, clause_authors = [], st.get("clause_test_authors") or {}
         for iss in sorted((i for i in issues.values() if isinstance(i, dict)), key=lambda i: int(i.get("number") or 0)):
@@ -998,7 +1004,7 @@ def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: st
             if any(int(d) not in merged_issues for d in (iss.get("depends_on") or []) if str(d).isdigit()):
                 continue
             test_authors = {int(x) for x in (iss.get("test_author_owner_ids") or []) if str(x).isdigit()} | {int(x) for cl in (iss.get("clauses") or []) for x in (clause_authors.get(str(cl)) or []) if str(x).isdigit()}
-            if oid > 0 and kind == "build" and (int(iss.get("author_owner_id") or 0) == oid or oid in test_authors):
+            if oid > 0 and kind == "build" and (int(iss.get("author_owner_id") or 0) == oid or oid in test_authors or (duty_bal > 0 and open_peers > 0)):
                 continue
             free.append({"issue_number": iss.get("number"), "title": iss.get("title") or f"Issue #{iss.get('number')}", "kind": kind, "points": iss.get("points") or 1, "allowed_files": iss.get("allowed_files") or []})
         if free:
@@ -1445,17 +1451,9 @@ def cmd_resolve_reverted_pr(args: argparse.Namespace) -> int:
 
 
 def cmd_next_work(args: argparse.Namespace) -> int:
-    def _load(p: str, default: Any) -> Any:
-        if not p:
-            return default
-        if p == "-":
-            return json.loads(sys.stdin.read() or "{}")
-        path = pathlib.Path(p)
-        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
-
-    state = _load(args.state or "", {})
+    _load = lambda p, d: d if not p else (json.loads(sys.stdin.read() or "{}") if p == "-" else (json.loads(pathlib.Path(p).read_text(encoding="utf-8")) if pathlib.Path(p).exists() else d))
     pr_checks = _load(getattr(args, "pr_checks", "") or "", None)
-    res = compute_next_work(state, owner_id=args.owner_id, login=args.login or "", pr_checks=pr_checks if isinstance(pr_checks, list) else None)
+    res = compute_next_work(_load(args.state or "", {}), owner_id=args.owner_id, login=args.login or "", pr_checks=pr_checks if isinstance(pr_checks, list) else None)
     text = json.dumps(res, indent=2) + "\n"
     if args.out:
         pathlib.Path(args.out).write_text(text, encoding="utf-8")

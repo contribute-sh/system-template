@@ -851,6 +851,10 @@ class TestGhEventsToArbiter(unittest.TestCase):
         p_pipe = subprocess.run(["bash", "-c", f'python3 "{bridge.__file__}" next-work --state <(echo \'{{"system":{{"stopped":true}}}}\')'], capture_output=True, text=True)
         self.assertEqual(p_pipe.returncode, 0, p_pipe.stderr)
         self.assertTrue(json.loads(p_pipe.stdout)["stop_loop"])
+        objd = json.loads(json.dumps(waiting)); objd["pull_requests"]["11"]["objections"] = [{"owner_id": 201, "head_sha": "def", "status": "open"}]
+        self.assertEqual(bridge.compute_next_work(objd, owner_id=201)["action"], "ready_issue")
+        objd["pull_requests"]["11"]["head_sha"] = "def2"
+        self.assertEqual(bridge.compute_next_work(objd, owner_id=201)["action"], "review_pr")
 
 
 if __name__ == "__main__":
