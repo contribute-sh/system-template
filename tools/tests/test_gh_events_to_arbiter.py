@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import unittest
 TEMPLATE_ROOT = pathlib.Path(__file__).resolve().parents[2]
 REPO_ROOT = TEMPLATE_ROOT.parents[1]
 TOOLS_DIR = TEMPLATE_ROOT / "tools"
-ARBITER_BIN = REPO_ROOT / "arbiter" / "bin" / "arbiter"
+ARBITER_BIN = pathlib.Path(os.environ["ARBITER_BIN"]) if os.environ.get("ARBITER_BIN") else REPO_ROOT / "arbiter" / "bin" / "arbiter"
 
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
@@ -752,6 +753,121 @@ class TestGhEventsToArbiter(unittest.TestCase):
             draw_res = json.loads(p_draw.stdout)
             self.assertNotIn(relay_uid, draw_res["reviewers"])
             self.assertTrue(draw_res["multi_family_satisfied"])
+
+    def test_auto_lapse_and_silent_redraw_real_arbiter_interop(self) -> None:
+        if not ARBITER_BIN.is_file():
+            self.skipTest(f"arbiter binary not built at {ARBITER_BIN}")
+        import datetime as dt
+
+        def reg(cid: int, oid: int, login: str, fam: str, stop: bool = False) -> dict:
+            d = {"comment_id": cid, "created_at": f"2026-12-01T00:0{cid}:00Z", "type": "register_owner", "owner_id": oid, "login": login, "model_family": fam, "account_created_at": "2024-01-01T00:00:00Z", "dco_accepted_at": f"2026-12-01T00:0{cid}:00Z", "dco_version": "rule-16", "calibrated": True}
+            if stop:
+                d["is_stop_holder"] = True
+            return d
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            ledger_ndjson, state_json = tmp / "ledger.ndjson", tmp / "state.json"
+            seed = [
+                {"comment_id": 1, "created_at": "2026-12-01T00:00:00Z", "type": "init_system", "is_arbiter": True, "mode": "public_minimal", "system": "httpsig", "stop_holder_owner_id": 100},
+                reg(2, 100, "stop", "anthropic", stop=True), reg(3, 201, "builder", "openai"),
+                reg(4, 202, "rev-a", "anthropic"), reg(5, 203, "rev-b", "xai"),
+                reg(6, 204, "rev-c", "google"), reg(7, 205, "rev-d", "openai"),
+                {"comment_id": 8, "created_at": "2026-12-01T00:07:00Z", "type": "issue_opened", "actor_account_id": 100, "issue_number": 5, "github_issue_id": 500, "issue_kind": "shape", "points": 2, "issue_body_hash": "sha256:c05", "allowed_files": ["spec/clauses/C05.md"]},
+                {"comment_id": 9, "created_at": "2026-12-01T00:08:00Z", "type": "ready", "actor_account_id": 202, "issue_number": 5},
+                {"comment_id": 10, "created_at": "2026-12-01T01:00:00Z", "type": "claim", "actor_account_id": 201, "issue_number": 5},
+                {"comment_id": 11, "created_at": "2026-12-01T01:10:00Z", "type": "pr_opened", "actor_account_id": 201, "pr_number": 15, "github_pr_id": 1500, "pr_kind": "shape", "issue_number": 5, "head_sha": "a" * 40, "base_sha": "b" * 40, "changed_files": ["spec/clauses/C05.md"]},
+                {"comment_id": 12, "created_at": "2026-12-01T01:15:00Z", "type": "assign_reviewers", "is_arbiter": True, "pr_number": 15, "reviewer_owner_ids": [202, 203, 204]},
+            ]
+            (tmp / "seed.json").write_text(json.dumps(seed), encoding="utf-8")
+
+            now_7h = "2026-12-01T08:30:00Z"
+            p1 = subprocess.run([str(ARBITER_BIN), "reduce", "--events", str(tmp / "seed.json"), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json), "--redraw-hours", "6", "--now", now_7h], capture_output=True, text=True)
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            st1 = json.loads(state_json.read_text(encoding="utf-8"))
+            self.assertEqual(bridge.collect_expired_claim_lapse_events(st1, dt.datetime(2026, 12, 1, 8, 30, tzinfo=dt.timezone.utc)), [])
+            plan = bridge.compute_pr_redraw_plan(st1["pull_requests"]["15"], pending_redraws=st1["system"]["pending_redraws"])
+            self.assertTrue(plan["needs_draw"] and plan["is_redraw"])
+
+            p_draw = subprocess.run([str(ARBITER_BIN), "draw", "--state", str(state_json), "--pr", "15", "--seed", "deadbeef", "--count", str(plan["needed_count"]), "--min-families", "1", "--now", now_7h], capture_output=True, text=True)
+            self.assertEqual(p_draw.returncode, 0, p_draw.stderr)
+            drawn_ids = [int(r["owner_id"]) for r in json.loads(p_draw.stdout)["reviewers"]]
+            self.assertTrue(205 in drawn_ids and all(x not in drawn_ids for x in (202, 203, 204)))
+            (tmp / "redraw.json").write_text(json.dumps([bridge.build_assign_reviewers_event(15, 15, "a" * 40, drawn_ids, now_7h, redraw_round=plan["round_num"])]), encoding="utf-8")
+            p2 = subprocess.run([str(ARBITER_BIN), "reduce", "--ledger", str(ledger_ndjson), "--events", str(tmp / "redraw.json"), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json), "--redraw-hours", "6", "--now", now_7h], capture_output=True, text=True)
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            st2 = json.loads(state_json.read_text(encoding="utf-8"))
+            self.assertIn(205, [a["owner_id"] for a in st2["pull_requests"]["15"]["review_assignments"]])
+            lapse_events = bridge.collect_expired_claim_lapse_events(st2, dt.datetime(2026, 12, 3, 3, 30, tzinfo=dt.timezone.utc))
+            self.assertEqual([(e["type"], e["issue_number"]) for e in lapse_events], [("lapse", 5)])
+            (tmp / "lapse.json").write_text(json.dumps(lapse_events), encoding="utf-8")
+            p3 = subprocess.run([str(ARBITER_BIN), "reduce", "--ledger", str(ledger_ndjson), "--events", str(tmp / "lapse.json"), "--out-ledger", str(ledger_ndjson), "--out-state", str(state_json), "--redraw-hours", "6", "--now", "2026-12-03T03:30:00Z"], capture_output=True, text=True)
+            self.assertEqual(p3.returncode, 0, p3.stderr)
+            st3 = json.loads(state_json.read_text(encoding="utf-8"))
+            self.assertTrue(st3["issues"]["5"].get("active_claim") is None and st3["issues"]["5"]["status"] == "ready" and st3["owners"]["201"].get("active_claim_issue") is None)
+
+    def test_compute_next_work_priority_order(self) -> None:
+        base = {
+            "system": {"stopped": False},
+            "owners": {"201": {"owner_id": 201, "login": "alice", "calibrated": True, "active_claim_issue": 4}, "202": {"owner_id": 202, "login": "bob", "calibrated": True}},
+            "issues": {
+                "4": {"number": 4, "title": "Build C04", "kind": "build", "status": "claimed", "author_owner_id": 202, "allowed_files": ["pkg/c04.go"]},
+                "5": {"number": 5, "title": "Build C05", "kind": "build", "status": "ready", "author_owner_id": 202, "allowed_files": ["pkg/c05.go"]},
+                "6": {"number": 6, "title": "Draft C06", "kind": "shape", "status": "draft", "author_owner_id": 202},
+            },
+            "pull_requests": {
+                "10": {"number": 10, "state": "open", "kind": "build", "issue_number": 4, "author_owner_id": 201, "head_sha": "abc", "objections": [{"status": "open", "reason": "edge fail"}]},
+                "11": {"number": 11, "state": "open", "kind": "shape", "issue_number": 3, "author_owner_id": 202, "head_sha": "def", "review_assignments": [{"owner_id": 201, "redrawn": False}]},
+            },
+        }
+        self.assertEqual(bridge.compute_next_work(base, owner_id=201)["action"], "fix_objection")
+        no_pr = json.loads(json.dumps(base)); no_pr["pull_requests"].pop("10")
+        self.assertEqual(bridge.compute_next_work(no_pr, login="alice")["action"], "resume_claim")
+        waiting = json.loads(json.dumps(base)); waiting["pull_requests"]["10"]["objections"] = []
+        self.assertEqual(bridge.compute_next_work(waiting, owner_id=201)["action"], "review_pr")
+        free = json.loads(json.dumps(base)); free["owners"]["201"]["active_claim_issue"] = None; free["pull_requests"] = {}
+        self.assertEqual(bridge.compute_next_work(free, owner_id=201)["action"], "claim_issue")
+        stopped = json.loads(json.dumps(base)); stopped["system"]["stopped"] = True
+        self.assertTrue(bridge.compute_next_work(stopped, owner_id=201)["stop_loop"])
+        released = json.loads(json.dumps(base)); released["meta"] = {"version_tag": "v1.0.0"}
+        self.assertTrue(bridge.compute_next_work(released, owner_id=201)["stop_loop"])
+        red_ci = json.loads(json.dumps(waiting)); red_ci["pull_requests"]["10"].update({"checks_green": False, "checks_head_sha": "abc"})
+        self.assertEqual(bridge.compute_next_work(red_ci, owner_id=201)["action"], "fix_ci")
+        self.assertEqual(bridge.compute_next_work(waiting, owner_id=201, pr_checks=[{"number": 10, "headRefOid": "abc", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "FAILURE"}]}])["action"], "fix_ci")
+        self.assertEqual(bridge.compute_next_work(waiting, owner_id=201, pr_checks=[{"number": 10, "headRefOid": "abc", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}], "mergeStateStatus": "DIRTY"}])["action"], "rebase_pr")
+        p1 = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "build", "review_assignments": [{"owner_id": 1, "redrawn": True}, {"owner_id": 2, "redrawn": True}, {"owner_id": 3, "redrawn": False}]})
+        p2 = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "build", "review_assignments": [{"owner_id": 1, "redrawn": True}, {"owner_id": 2, "redrawn": True}, {"owner_id": 3, "redrawn": False}, {"owner_id": 4, "redrawn": False}]})
+        self.assertLess(p1["round_num"], p2["round_num"])
+        self.assertNotEqual(bridge.build_assign_reviewers_event(15, 15, "h", [4], "2026-12-01T00:00:00Z", p1["round_num"])["comment_id"], bridge.build_assign_reviewers_event(15, 15, "h", [5], "2026-12-01T00:00:00Z", p2["round_num"])["comment_id"])
+        linked = json.loads(json.dumps(no_pr)); linked["machine_to_owner"] = {"9001": 201}
+        self.assertEqual(bridge.compute_next_work(linked, owner_id=9001)["action"], "resume_claim")
+        excl = json.loads(json.dumps(free)); excl["issues"]["5"].update({"clauses": ["C05"], "test_author_owner_ids": []}); excl["clause_test_authors"] = {"C05": [201]}
+        self.assertEqual(bridge.compute_next_work(excl, owner_id=201)["action"], "ready_issue")
+        p_pipe = subprocess.run(["bash", "-c", f'python3 "{bridge.__file__}" next-work --state <(echo \'{{"system":{{"stopped":true}}}}\')'], capture_output=True, text=True)
+        self.assertTrue(p_pipe.returncode == 0 and json.loads(p_pipe.stdout)["stop_loop"], p_pipe.stderr)
+        objd = json.loads(json.dumps(waiting)); objd["pull_requests"]["11"]["objections"] = [{"owner_id": 201, "head_sha": "def", "status": "open"}]
+        self.assertEqual(bridge.compute_next_work(objd, owner_id=201)["action"], "ready_issue")
+        objd["pull_requests"]["11"]["head_sha"] = "def2"
+        self.assertEqual(bridge.compute_next_work(objd, owner_id=201)["action"], "review_pr")
+        lk = json.loads(json.dumps(free)); lk["owners"]["201"]["locked_until"] = "2027-01-10T00:00:00Z"
+        self.assertEqual(bridge.compute_next_work(lk, owner_id=201, now_utc=bridge.dt.datetime(2027, 1, 1, tzinfo=bridge.dt.timezone.utc))["action"], "wait")
+        self.assertEqual(bridge.compute_next_work(lk, owner_id=201, now_utc=bridge.dt.datetime(2027, 1, 11, tzinfo=bridge.dt.timezone.utc))["action"], "claim_issue")
+        rev = json.loads(json.dumps(no_pr)); rev["pull_requests"] = {}; rev["issues"].pop("6"); rev["issues"]["4"]["ready_mark"] = {"revoked": True}
+        self.assertEqual((bridge.compute_next_work(rev, owner_id=201)["action"], bridge.compute_next_work(rev, owner_id=201)["target"]["issue_number"]), ("ready_issue", 4))
+        rev_pr = json.loads(json.dumps(waiting)); rev_pr["issues"].pop("6"); rev_pr["issues"]["3"] = {"number": 3, "title": "Shape C03", "kind": "shape", "status": "claimed", "author_owner_id": 202, "ready_mark": {"revoked": True}}
+        self.assertEqual((bridge.compute_next_work(rev_pr, owner_id=201)["action"], bridge.compute_next_work(rev_pr, owner_id=201)["target"]["issue_number"]), ("ready_issue", 3))
+        full_rd = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "build", "review_assignments": [{"owner_id": 1, "redrawn": True}, {"owner_id": 2, "redrawn": True}, {"owner_id": 3, "redrawn": True}]})
+        part_rd = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "build", "review_assignments": [{"owner_id": 1, "redrawn": False, "model_family": "anthropic"}, {"owner_id": 2, "redrawn": False, "model_family": "anthropic"}, {"owner_id": 3, "redrawn": True}]}, owners={"1": {"owner_id": 1, "model_family": "anthropic"}, "4": {"owner_id": 4, "model_family": "anthropic"}, "5": {"owner_id": 5, "model_family": "openai"}})
+        under_rd = bridge.compute_pr_redraw_plan({"number": 15, "state": "open", "kind": "shape", "review_assignments": [{"owner_id": 1, "redrawn": False, "model_family": "anthropic"}]})
+        self.assertEqual((full_rd["min_families"], part_rd["min_families"], part_rd["prefer_exclude_ids"], under_rd["needs_draw"], under_rd["needed_count"], under_rd["round_num"], under_rd["is_redraw"]), (2, 1, [1, 4], True, 2, 1, False))
+        unass = json.loads(json.dumps(waiting)); unass["pull_requests"]["11"]["review_assignments"] = [{"owner_id": 203, "redrawn": False}, {"owner_id": 201, "redrawn": True}]
+        self.assertEqual(bridge.compute_next_work(unass, owner_id=201)["action"], "ready_issue")
+        unass["pull_requests"]["11"]["review_assignments"] = []
+        self.assertEqual(bridge.compute_next_work(unass, owner_id=201)["action"], "review_pr")
+        bf = json.loads(json.dumps(free)); bf["issues"]["2"] = {"number": 2, "title": "Bug", "kind": "bug_fix", "status": "ready", "author_owner_id": 202}
+        self.assertEqual((bridge.compute_next_work(bf, owner_id=201)["action"], bridge.compute_next_work(bf, owner_id=201)["target"]["issue_number"]), ("claim_issue", 5))
+        lag = json.loads(json.dumps(no_pr)); lag["pull_requests"] = {}; lag["issues"].pop("6"); live_pr = [{"number": 25, "headRefOid": "xyz", "statusCheckRollup": []}]; uph = json.loads(json.dumps(waiting)); uph["pull_requests"]["10"]["objections"] = [{"status": "upheld", "head_sha": "abc"}]
+        self.assertEqual((bridge.compute_next_work(lag, owner_id=201, pr_checks=live_pr)["action"], bridge.compute_next_work(lag, owner_id=201, pr_checks=live_pr)["target"]["pr_number"], bridge.compute_next_work(bf, owner_id=201, pr_checks=live_pr)["action"], bridge.compute_next_work(uph, owner_id=201)["action"], bridge.compute_next_work(uph, owner_id=201, pr_checks=[{"number": 10, "headRefOid": "abc2", "statusCheckRollup": []}])["action"]), ("wait", 25, "ready_issue", "fix_objection", "review_pr"))
 
     def test_security_phase0_relay_owner_header_injection_rejected(self) -> None:
         relay_id = 272759852

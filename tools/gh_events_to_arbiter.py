@@ -58,7 +58,11 @@ SYNTH_PR_MERGED_BASE = 9_500_000_000_000
 SYNTH_PR_CLOSED_BASE = 9_600_000_000_000
 SYNTH_CHECKS_BASE = 9_700_000_000_000
 SYNTH_ISSUE_OPEN_BASE = 9_800_000_000_000
+SYNTH_LAPSE_BASE = 9_900_000_000_000
 SYNTH_HASH_MOD = 100_000_000_000
+
+CLAIM_INACTIVITY_LIMIT_SEC = 48 * 3600
+CLAIM_HARD_MAX_ACTIVE_LIMIT_SEC = 7 * 24 * 3600
 
 # Stage 1.5 Patch Relay disjoint owner_id namespace (strictly verified against trusted relay_bot_id).
 RELAY_OWNER_MIN = 8_000_000_000_000
@@ -954,6 +958,182 @@ def build_assign_reviewers_event(
     }
 
 
+def build_lapse_event(issue_number: int, attempt: int, created_at: str, reason: str = "inactivity_48h") -> dict[str, Any]:
+    return {"comment_id": deterministic_synth_id(SYNTH_LAPSE_BASE, f"{issue_number}:{attempt}:lapse"), "created_at": created_at, "type": "lapse", "is_arbiter": True, "issue_number": int(issue_number), "reason": str(reason or "inactivity_48h")}
+
+
+def compute_claim_expired(claim: dict[str, Any], now_utc: dt.datetime) -> tuple[bool, str]:
+    """Mirror arbiter/ledger/timer.go ComputeClaimTimer (pause-aware 48h inactivity / 7d active max)."""
+    if not isinstance(claim, dict):
+        return False, ""
+    now_dt = now_utc.astimezone(dt.timezone.utc)
+    active_sec, inactivity_sec = int(claim.get("active_elapsed_sec") or 0), int(claim.get("inactivity_elapsed_sec") or 0)
+    if not claim.get("paused_since"):
+        ref = parse_iso_utc(str(claim.get("last_activity_at") or "")) or parse_iso_utc(str(claim.get("claimed_at") or ""))
+        if ref is not None and now_dt > ref:
+            delta = int((now_dt - ref).total_seconds())
+            active_sec, inactivity_sec = active_sec + delta, inactivity_sec + delta
+    return (True, "hard_max_7d") if active_sec >= CLAIM_HARD_MAX_ACTIVE_LIMIT_SEC else ((True, "inactivity_48h") if inactivity_sec >= CLAIM_INACTIVITY_LIMIT_SEC else (False, ""))
+
+
+def collect_expired_claim_lapse_events(state: dict[str, Any] | None, now_utc: dt.datetime) -> list[dict[str, Any]]:
+    """Build deterministic synthetic `lapse` events for expired unpaused claims in ledger state."""
+    if not isinstance(state, dict):
+        return []
+    now_dt = now_utc.astimezone(dt.timezone.utc)
+    now_iso, issues, events = fmt_iso_utc(now_dt), state.get("issues") or {}, []
+    for num_str in sorted(issues, key=lambda s: int(s) if str(s).isdigit() else 0):
+        iss = issues.get(num_str)
+        claim = iss.get("active_claim") if isinstance(iss, dict) else None
+        expired, reason = compute_claim_expired(claim, now_dt) if isinstance(claim, dict) else (False, "")
+        issue_num = int(iss.get("number") or (int(num_str) if str(num_str).isdigit() else 0)) if isinstance(iss, dict) else 0
+        if expired and issue_num > 0:
+            events.append(build_lapse_event(issue_num, int(claim.get("attempt") or iss.get("attempt_count") or 1), now_iso, reason=reason))
+    return sorted(events, key=lambda e: (str(e["created_at"]), int(e["comment_id"])))
+
+
+def compute_pr_redraw_plan(
+    pr_rec: dict[str, Any] | None,
+    pending_redraws: list[dict[str, Any]] | None = None,
+    target_panel_size: int = 3,
+    owners: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Determine whether an open PR needs an initial draw or silent-reviewer replacement redraw."""
+    noop = {"needs_draw": False, "is_redraw": False, "needed_count": 0, "exclude_ids": [], "prefer_exclude_ids": [], "round_num": 0, "min_families": 2, "retained_families": []}
+    if not isinstance(pr_rec, dict) or str(pr_rec.get("state") or "").lower() != "open":
+        return noop
+    pr_num = int(pr_rec.get("number") or 0)
+    req_confs = 2 if str(pr_rec.get("kind") or "build").lower() in ("shape", "upkeep", "revert") else 1
+    valid_confs = sum(1 for c in (pr_rec.get("confirmations") or []) if isinstance(c, dict) and not c.get("voided") and not c.get("voided_reason"))
+    if valid_confs >= req_confs:
+        return noop
+    assignments = [a for a in (pr_rec.get("review_assignments") or []) if isinstance(a, dict)]
+    if not assignments:
+        return {**noop, "needs_draw": True, "needed_count": target_panel_size}
+    active = [a for a in assignments if not a.get("redrawn") and int(a.get("owner_id") or 0) > 0]
+    active_ids = sorted({int(a.get("owner_id") or 0) for a in active})
+    retained_fams = sorted({str(a.get("model_family") or ((owners or {}).get(str(int(a.get("owner_id") or 0))) or {}).get("model_family") or "").lower() for a in active} - {"", "unknown"})
+    redrawn_count = sum(1 for a in assignments if a.get("redrawn"))
+    pr_pending = [p for p in (pending_redraws or []) if isinstance(p, dict) and int(p.get("pr_number") or 0) == pr_num]
+    needed = max(0, target_panel_size - len(active_ids))
+    if needed <= 0:
+        return {**noop, "exclude_ids": active_ids, "retained_families": retained_fams}
+    round_num = max(len(assignments), redrawn_count, int(pr_rec.get("redraw_count") or 0), len(pr_pending), 1)
+    min_fams = 2 if (not active_ids or (len(retained_fams) < 2 and needed >= 2)) else 1
+    prefer_ex = sorted({int(o.get("owner_id") or k) for k, o in (owners or {}).items() if isinstance(o, dict) and str(o.get("model_family") or "").lower() in retained_fams}) if len(retained_fams) == 1 and needed == 1 else []
+    return {"needs_draw": True, "is_redraw": bool(redrawn_count > 0 or pr_pending), "needed_count": needed, "exclude_ids": active_ids, "prefer_exclude_ids": prefer_ex, "round_num": round_num, "min_families": min_fams, "retained_families": retained_fams}
+
+
+def compute_next_work(state: dict[str, Any] | None, owner_id: int = 0, login: str = "", pr_checks: list[dict[str, Any]] | None = None, now_utc: dt.datetime | None = None) -> dict[str, Any]:
+    """Stateless work router for direct-GitHub contributors: returns the highest-priority next action."""
+    st = state if isinstance(state, dict) else {}
+    system, owners, issues, prs = st.get("system") or {}, st.get("owners") or {}, st.get("issues") or {}, st.get("pull_requests") or {}
+    if system.get("stopped"):
+        return {"action": "stop", "stop_loop": True, "reason": str(system.get("stopped_reason") or "System halted by /stop"), "retry_after_sec": 0, "target": None}
+    rel = (st.get("meta") or {}).get("version_tag") or system.get("released_tag")
+    if rel:
+        return {"action": "stop", "stop_loop": True, "reason": f"System released as {rel}", "retry_after_sec": 0, "target": None}
+
+    raw_oid = int(owner_id or 0)
+    oid = int((st.get("machine_to_owner") or {}).get(str(raw_oid), raw_oid)) if raw_oid > 0 else 0
+    if oid <= 0 and login:
+        want = login.strip().lower()
+        for k, rec in owners.items():
+            if isinstance(rec, dict) and str(rec.get("login") or "").strip().lower() == want:
+                oid = int(rec.get("owner_id") or k)
+                break
+    owner_rec = owners.get(str(oid)) if oid > 0 else None
+    lock_dt = parse_iso_utc(str((owner_rec or {}).get("locked_until") or ""))
+    owner_blocked = bool((owner_rec or {}).get("barred")) or (lock_dt is not None and lock_dt > (now_utc or dt.datetime.now(dt.timezone.utc)))
+    merged_issues = {int(r.get("number") or k) for k, r in issues.items() if isinstance(r, dict) and str(r.get("status") or "").lower() == "merged"}
+    open_prs = sorted((p for p in prs.values() if isinstance(p, dict) and str(p.get("state") or "").lower() == "open"), key=lambda p: int(p.get("number") or 0))
+    my_prs = [p for p in open_prs if oid > 0 and int(p.get("author_owner_id") or 0) == oid]
+
+    live_by_num = {int(c.get("number") or 0): c for c in (pr_checks or []) if isinstance(c, dict) and int(c.get("number") or 0) > 0}
+    for pr in my_prs:
+        pr_head = str((live_by_num.get(int(pr.get("number") or 0)) or {}).get("headRefOid") or pr.get("head_sha") or "")
+        objs = [o for o in (pr.get("objections") or []) if isinstance(o, dict) and not o.get("resolved") and (str(o.get("status") or "open").lower() == "open" or (str(o.get("status") or "").lower() == "upheld" and (not pr_head or not o.get("head_sha") or o.get("head_sha") == pr_head)))]
+        if objs:
+            return {"action": "fix_objection", "stop_loop": False, "reason": f"PR #{pr.get('number')} has {len(objs)} open objection(s).", "retry_after_sec": 15, "target": {"pr_number": pr.get("number"), "head_sha": pr_head or pr.get("head_sha"), "objections": objs}}
+    for num in sorted({int(p.get("number") or 0) for p in my_prs} | set(live_by_num)):
+        pr = next((p for p in my_prs if int(p.get("number") or 0) == num), {})
+        live = live_by_num.get(num) or {}
+        head = str(live.get("headRefOid") or pr.get("head_sha") or "")
+        rollup = [c for c in (live.get("statusCheckRollup") or []) if isinstance(c, dict)]
+        failed = [
+            str(c.get("name") or c.get("context") or "check") for c in rollup
+            if (str(c.get("status") or "").upper() == "COMPLETED" and str(c.get("conclusion") or "").upper() not in ("", "SUCCESS", "NEUTRAL", "SKIPPED", "ACTION_REQUIRED"))
+            or str(c.get("state") or "").upper() in ("FAILURE", "ERROR")
+        ]
+        if failed or (not rollup and pr.get("checks_green") is False and pr.get("checks_head_sha") and pr.get("checks_head_sha") == head):
+            return {"action": "fix_ci", "stop_loop": False, "reason": f"PR #{num} has failing check(s).", "retry_after_sec": 15, "target": {"pr_number": num, "head_sha": head, "failed_checks": failed or ["checks_red"]}}
+        mstate = str(live.get("mergeStateStatus") or "").upper()
+        if mstate in ("DIRTY", "BEHIND"):
+            return {"action": "rebase_pr", "stop_loop": False, "reason": f"PR #{num} is {mstate.lower()} against main; rebase and push.", "retry_after_sec": 15, "target": {"pr_number": num, "head_sha": head, "merge_state": mstate.lower()}}
+
+    claim_num = int((owner_rec or {}).get("active_claim_issue") or 0)
+    claim_iss = issues.get(str(claim_num)) or {} if claim_num > 0 else {}
+    if claim_num > 0 and not live_by_num and not any(int(p.get("issue_number") or 0) == claim_num for p in my_prs) and not (claim_iss.get("ready_mark") or {}).get("revoked"):
+        return {"action": "resume_claim", "stop_loop": False, "reason": f"Resume active claim on issue #{claim_num}.", "retry_after_sec": 15, "target": {"issue_number": claim_num, "title": claim_iss.get("title") or f"Issue #{claim_num}", "kind": claim_iss.get("kind") or claim_iss.get("issue_kind") or "build", "allowed_files": claim_iss.get("allowed_files") or []}}
+
+    is_cal = bool((owner_rec or {}).get("calibrated") or (owner_rec or {}).get("is_confirmer")) if owner_rec else False
+    open_peers = 0
+    if oid > 0 and is_cal and not owner_blocked:
+        assigned, confirmable = [], []
+        for pr in open_prs:
+            if int(pr.get("author_owner_id") or 0) == oid:
+                continue
+            iss_num = int(pr.get("issue_number") or 0)
+            iss_rec = issues.get(str(iss_num)) if iss_num > 0 else None
+            kind = str(pr.get("kind") or "build").lower()
+            if iss_rec and kind in ("build", "bug_fix") and int(iss_rec.get("author_owner_id") or 0) == oid:
+                continue
+            head = str(pr.get("head_sha") or "")
+            confs = [c for c in (pr.get("confirmations") or []) if isinstance(c, dict) and not c.get("voided") and not c.get("voided_reason") and (not head or not c.get("head_sha") or c.get("head_sha") == head)]
+            if any(int(c.get("owner_id") or 0) == oid for c in confs) or len(confs) >= (2 if kind in ("shape", "upkeep") else 1):
+                continue
+            open_peers += 1
+            rm = (iss_rec or {}).get("ready_mark") or {}
+            if rm.get("revoked") or (iss_rec and iss_rec.get("live_issue_body_hash") and rm.get("issue_body_hash") and iss_rec.get("live_issue_body_hash") != rm.get("issue_body_hash")):
+                continue
+            if any(isinstance(o, dict) and int(o.get("owner_id") or 0) == oid and (not head or not o.get("head_sha") or o.get("head_sha") == head) for o in (pr.get("objections") or [])):
+                continue
+            entry = {"pr_number": pr.get("number"), "head_sha": head, "kind": kind, "issue_number": iss_num}
+            assigns = [a for a in (pr.get("review_assignments") or []) if isinstance(a, dict)]
+            if any(int(a.get("owner_id") or 0) == oid and not a.get("redrawn") for a in assigns):
+                assigned.append(entry)
+            elif not assigns:
+                confirmable.append(entry)
+        if assigned or confirmable:
+            pick = (assigned or confirmable)[0]
+            return {"action": "review_pr", "stop_loop": False, "reason": f"Review PR #{pick['pr_number']}.", "retry_after_sec": 15, "target": pick}
+
+    duty_bal = int(((owner_rec or {}).get("review_duty") or {}).get("balance") or 0)
+    if claim_num <= 0 and not my_prs and not live_by_num and not owner_blocked:
+        free, clause_authors = [], st.get("clause_test_authors") or {}
+        for iss in sorted((i for i in issues.values() if isinstance(i, dict)), key=lambda i: int(i.get("number") or 0)):
+            kind = str(iss.get("kind") or iss.get("issue_kind") or "build").lower()
+            if str(iss.get("status") or "").lower() != "ready" or iss.get("active_claim") or (kind == "bug_fix" and not (st.get("meta") or {}).get("release_tagged_at")):
+                continue
+            if any(int(d) not in merged_issues for d in (iss.get("depends_on") or []) if str(d).isdigit()):
+                continue
+            test_authors = {int(x) for x in (iss.get("test_author_owner_ids") or []) if str(x).isdigit()} | {int(x) for cl in (iss.get("clauses") or []) for x in (clause_authors.get(str(cl)) or []) if str(x).isdigit()}
+            if oid > 0 and kind in ("build", "bug_fix") and (int(iss.get("author_owner_id") or 0) == oid or oid in test_authors or (kind == "build" and duty_bal > 0 and open_peers > 0)):
+                continue
+            free.append({"issue_number": iss.get("number"), "title": iss.get("title") or f"Issue #{iss.get('number')}", "kind": kind, "points": iss.get("points") or 1, "allowed_files": iss.get("allowed_files") or []})
+        if free:
+            return {"action": "claim_issue", "stop_loop": False, "reason": f"{len(free)} ready issue(s) available; claim #{free[0]['issue_number']}.", "retry_after_sec": 15, "target": free[0], "free_issues": free[:10]}
+
+    if oid > 0 and is_cal and not owner_blocked:
+        need_ready = [{"issue_number": i.get("number"), "title": i.get("title") or f"Issue #{i.get('number')}", "kind": i.get("kind") or i.get("issue_kind") or "build"} for i in sorted((x for x in issues.values() if isinstance(x, dict)), key=lambda x: int(x.get("number") or 0)) if (str(i.get("status") or "").lower() in ("draft", "open", "reopened") or (str(i.get("status") or "").lower() == "claimed" and bool((i.get("ready_mark") or {}).get("revoked")))) and int(i.get("author_owner_id") or 0) != oid]
+        if need_ready:
+            return {"action": "ready_issue", "stop_loop": False, "reason": f"Issue #{need_ready[0]['issue_number']} needs /ready verification.", "retry_after_sec": 30, "target": need_ready[0]}
+
+    wait_pr = my_prs[0].get("number") if my_prs else (sorted(live_by_num)[0] if live_by_num else None)
+    wait_reason = f"Owner barred/locked until {(owner_rec or {}).get('locked_until') or 'lifted'}" if owner_blocked else (f"Waiting on PR #{wait_pr}" if wait_pr else "No actionable work right now")
+    return {"action": "wait", "stop_loop": False, "reason": wait_reason, "retry_after_sec": 300 if owner_blocked else 60, "target": {"pr_number": wait_pr} if wait_pr else None}
+
+
 def build_checks_reported_event(
     pr_number: int,
     gh_pr_id: int,
@@ -1396,6 +1576,18 @@ def cmd_resolve_reverted_pr(args: argparse.Namespace) -> int:
     return 0 if num > 0 else 1
 
 
+def cmd_next_work(args: argparse.Namespace) -> int:
+    _load = lambda p, d: d if not p else (json.loads(sys.stdin.read() or "{}") if p == "-" else (json.loads(pathlib.Path(p).read_text(encoding="utf-8")) if pathlib.Path(p).exists() else d))
+    pr_checks = _load(getattr(args, "pr_checks", "") or "", None)
+    res = compute_next_work(_load(args.state or "", {}), owner_id=args.owner_id, login=args.login or "", pr_checks=pr_checks if isinstance(pr_checks, list) else None)
+    text = json.dumps(res, indent=2) + "\n"
+    if args.out:
+        pathlib.Path(args.out).write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="GitHub-to-Arbiter event bridge and scope checker.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1459,6 +1651,14 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--pulls", default="")
     p_rev.add_argument("--commit-msg", default="")
     p_rev.set_defaults(func=cmd_resolve_reverted_pr)
+
+    p_next = sub.add_parser("next-work")
+    p_next.add_argument("--state", required=True)
+    p_next.add_argument("--owner-id", type=int, default=0)
+    p_next.add_argument("--login", default="")
+    p_next.add_argument("--pr-checks", default="")
+    p_next.add_argument("--out", default="")
+    p_next.set_defaults(func=cmd_next_work)
 
     args = parser.parse_args(argv)
     return int(args.func(args))
